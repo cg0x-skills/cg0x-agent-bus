@@ -1,0 +1,549 @@
+"""Trusted invitation client. Preview and install passive files; never import code from a received archive."""
+import argparse
+import base64
+from contextlib import closing
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import sqlite3
+import stat
+import string
+import sys
+import tempfile
+import time
+from urllib import parse, request
+import uuid
+import zipfile
+
+# The standalone handoff prepends the same trusted wire classes to this source.
+if "HttpHub" not in globals():
+    from transports import HttpHub, LocalDir, NoRedirect, ReadDeadline, encode, http_json, loopback
+
+MAX_ZIP = 512 * 1024
+FILES = ("SKILL.md", "assets/config.example.json", "assets/hub_server.py",
+         "references/harness-adapters.md", "references/protocol.md", "scripts/bus.py",
+         "scripts/claim.py", "scripts/enrollment.py", "scripts/maintenance.py", "scripts/transports.py", "tests/test_bus.py")
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def identifier(value):
+    return isinstance(value, str) and 0 < len(value) <= 80 and all(c.isalnum() or c in "-_" for c in value)
+
+
+def check_code(code):
+    need(isinstance(code, str) and code[:4] == "inv_" and 12 <= len(code[4:]) <= 16 and
+         all(c in string.ascii_letters + string.digits for c in code[4:]), "Invalid invitation code")
+
+
+def signing(key, data):
+    return hmac.new(bytes.fromhex(key), canonical(data), hashlib.sha256).hexdigest()
+
+
+def signed(key, **data):
+    return dict(data, mac=signing(key, data))
+
+
+def authenticate(data, key, fields):
+    need(isinstance(data, dict) and set(data) == set(fields) | {"mac"}, "Unexpected control fields")
+    unsigned = {k: data[k] for k in fields}
+    need(isinstance(data["mac"], str) and hmac.compare_digest(signing(key, unsigned), data["mac"]),
+         "Control record authentication failed")
+
+
+def archive_files(raw, expected=FILES):
+    need(len(raw) <= MAX_ZIP, "Skill ZIP exceeds 512 KiB")
+    files = {}
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        infos = archive.infolist()
+        need(set(expected) <= set(FILES) and len(infos) == len(expected) and
+             {i.orig_filename for i in infos} == set(expected), "Unexpected ZIP inventory")
+        need(sum(i.file_size for i in infos) <= 2 * 1024 * 1024, "Expanded ZIP exceeds 2 MiB")
+        for item in infos:
+            need(item.filename == item.orig_filename and stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+                 and not item.external_attr & (0x10 | 0x400) and not item.flag_bits & 1
+                 and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "Unsafe ZIP member")
+            with archive.open(item) as stream:
+                data = b"".join(iter(lambda: stream.read(65536), b""))
+            data.decode("utf-8")
+            files[item.filename] = data
+    return files
+
+
+def read_package(path):
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_ZIP + 1)
+    need(len(raw) <= MAX_ZIP, "ZIP exceeds limit")
+    return raw
+
+
+def source_url(url):
+    u = parse.urlsplit(url)
+    need(u.scheme == "https" and u.hostname and u.username is None and u.password is None and not u.fragment and not u.query,
+         "Package URL must be credential-free HTTPS")
+    return url
+
+
+def get_package(source, args):
+    mode = source.get("mode")
+    shapes = {"embedded": {"mode", "base64"}, "source": {"mode"}, "relay": {"mode", "id"}, "url": {"mode", "url"}}
+    need(mode in shapes and set(source) == shapes[mode], "Unknown package source")
+    if mode == "embedded":
+        encoded = source["base64"]
+        need(isinstance(encoded, str) and len(encoded) <= 4 * ((MAX_ZIP + 2) // 3), "Oversized embedded ZIP")
+        return base64.b64decode(encoded, validate=True)
+    if mode == "relay":
+        need(str(uuid.UUID(source["id"])) == source["id"], "Invalid Relay reference")
+    if mode == "url":
+        source_url(source["url"])
+    if args.package_file:
+        return read_package(args.package_file)
+    need(mode == "url" and args.trusted_skill_url == source["url"],
+         "Supply a trusted local --package-file, or pin the exact HTTPS --trusted-skill-url separately")
+    with request.build_opener(NoRedirect()).open(source["url"], timeout=15) as response:
+        data = response.read(MAX_ZIP + 1)
+    need(len(data) <= MAX_ZIP, "ZIP exceeds limit")
+    return data
+
+
+class ExistingDirectory(LocalDir):
+    """Use an existing LocalDir database; preview connections are URI read-only."""
+    def __init__(self, folder, readonly):
+        self.db = folder / "messages.sqlite3"
+        need(self.db.is_file(), "Existing bus directory required")
+        with self.db.open("rb") as stream:
+            header = stream.read(20)
+        need(header[18:20] == bytes([1, 1]), "Enrollment expects a rollback-journal LocalDir")
+        self.readonly = readonly
+
+    def connect(self):
+        mode = "ro" if self.readonly else "rw"
+        conn = sqlite3.connect(self.db.as_uri() + "?mode=" + mode, uri=True, timeout=15)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+
+class EnrollmentHub(HttpHub):
+    def exchange(self, url, headers, body=None):
+        return http_json(url, headers, body, limit=2 * 1024 * 1024, timeout=self.request_timeout(body))
+
+
+def check_http_endpoint(endpoint):
+    u = parse.urlsplit(endpoint)
+    need(u.hostname and (u.scheme == "https" or u.scheme == "http" and loopback(u.hostname)) and not u.query and not u.fragment and
+         u.username is None and u.password is None, "Invalid Hub URL")
+
+
+def connection(endpoint, readonly, token_file=None, config_dir=None):
+    u = parse.urlsplit(endpoint)
+    if u.scheme == "file":
+        need(token_file is None, "Local directory transport does not use a token file")
+        need(not u.netloc and not u.query and not u.fragment, "Use a local directory file URI")
+        path = Path(request.url2pathname(u.path))
+        need(path.is_absolute(), "Use an absolute local directory")
+        return ExistingDirectory(path, readonly)
+    check_http_endpoint(endpoint)
+    auth = {"token_file": str(token_file)} if token_file is not None else {"token_env": "HUB_TOKEN"}
+    return EnrollmentHub(dict(url=endpoint, **auth), config_dir)
+
+
+def one_invitation(t, args):
+    ch = "bus:enroll:" + args.code
+    rows = t.poll(ch, 2)["items"]
+    need(len(rows) == 1 and rows[0]["channel"] == ch and rows[0]["reply_to"] is None, "Invitation unavailable or ambiguous")
+    row = rows[0]
+    p = row["payload"]
+    fields = {"type", "version", "thread_id", "master_id", "issued_at", "expires_at", "sha256", "source",
+              "auto_approve", "expected_agent", "occupied_ids"}
+    key = os.environ.get("AGENT_BUS_INVITE_PROOF", "")
+    need(len(key) == 64 and len(bytes.fromhex(key)) == 32, "Set the trusted handoff proof separately from HUB_TOKEN")
+    authenticate(p, key, fields)
+    need(row["id"] == args.invite_id and p["type"] == "enroll_invite" and
+         type(p["version"]) is int and p["version"] == 1 and type(p["auto_approve"]) is bool and
+         p["thread_id"] == args.code and p["master_id"] == args.master_id and
+         type(p["issued_at"]) is int and type(p["expires_at"]) is int and
+         p["issued_at"] <= time.time() < p["expires_at"] <= p["issued_at"] + 86400,
+         "Invalid, expired or mismatched invitation")
+    need(p["sha256"] == args.expected_sha256, "Invitation disagrees with out-of-band digest")
+    need(p["expected_agent"] is None or identifier(p["expected_agent"]), "Invalid invited identity")
+    need(isinstance(p["occupied_ids"], list) and all(isinstance(i, str) and len(i) == 64
+         for i in p["occupied_ids"]), "Invalid occupied identity snapshot")
+    if args.agent_id is not None:
+        need(identifier(args.agent_id) and args.agent_id not in ("human", args.master_id) and
+             (p["expected_agent"] is None or args.agent_id == p["expected_agent"]) and
+             sha(canonical([args.code, args.agent_id])) not in p["occupied_ids"], "Choose the invited, fresh worker ID")
+    raw = get_package(p["source"], args)
+    need(sha(raw) == args.expected_sha256, "ZIP failed independent SHA-256 verification")
+    return row, raw, archive_files(raw)
+
+
+def journal_path(config):
+    return config.parent / ("." + config.name + ".enrollment.sqlite3")
+
+
+def load_local(path, code):
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute("SELECT document FROM claims WHERE code=?", (code,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def change_claim(path, code, old, new):
+    with closing(sqlite3.connect(path, timeout=15)) as db, db:
+        count = db.execute("UPDATE claims SET document=? WHERE code=? AND document=?",
+                           (canonical(new), code, canonical(old))).rowcount
+        need(count == 1, "Another claimant process changed the local journal")
+    return new
+
+
+def local_path(path):
+    p = Path(os.path.abspath(Path(path).expanduser()))
+    need(p.resolve() == p and not p.is_symlink(), "Choose a local path without symlink or junction redirection")
+    return p
+
+
+def writable_parent(path):
+    folder = path.parent
+    while not folder.exists() and folder != folder.parent:
+        folder = folder.parent
+    return folder.is_dir() and os.access(folder, os.W_OK | os.X_OK)
+
+
+def check_projects(projects):
+    need(isinstance(projects, list) and len(projects) <= 64 and all(identifier(i) for i in projects)
+         and len(set(projects)) == len(projects), "Projects must be distinct local aliases")
+
+
+def report_fields(p):
+    need(identifier(p["agent_id"]) and p["agent_id"] not in ("human", p["master_id"]), "Choose a fresh worker ID")
+    for k in ("harness", "os", "strengths"):
+        need(isinstance(p[k], str) and len(p[k].encode()) <= 1024, "Invalid report text")
+    check_projects(p["projects"])
+    need(p["dispatch_mode"] == "manual", "Initial enrollment is manual")
+
+
+def trusted_config(args, report):
+    # This configuration is built locally; project aliases disclose no paths and grant no capabilities.
+    if parse.urlsplit(args.hub_url).scheme == "file":
+        transport = {"type": "local-dir", "directory": str(Path(request.url2pathname(parse.urlsplit(args.hub_url).path)))}
+    else:
+        transport = {"type": "http-hub", "url": args.hub_url, "token_env": "HUB_TOKEN"}
+        if getattr(args, "token_file", None) is not None:
+            transport = {"type": "http-hub", "url": args.hub_url, "token_file": str(args.token_file)}
+    return {"identity": report["agent_id"], "role": "worker", "coordinator_id": args.master_id,
+            "allow_worker_to_worker_task": False, "roster": {}, "agents": [args.master_id, report["agent_id"]],
+            "transport": transport, "state_dir": "state-" + report["agent_id"], "projects": {}}
+
+
+def install_files(target, files):
+    if target.exists():
+        need(target.is_dir() and not target.is_symlink(), "Install destination is occupied")
+        actual = {}
+        for f in target.rglob("*"):
+            need(f.resolve() == f and not f.is_symlink(), "Unexpected link in installation")
+            if f.is_file():
+                actual[f.relative_to(target).as_posix()] = f.read_bytes()
+        need(actual == files, "Existing installation differs; choose a fresh root")
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp) / "payload"
+        for name, data in files.items():
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        stage.rename(target)
+
+
+REPORT = ("type", "version", "thread_id", "invite_id", "sha256", "master_id", "agent_id",
+          "harness", "os", "projects", "strengths", "dispatch_mode")
+
+
+def duration(raw):
+    value = float(raw)
+    if not math.isfinite(value) or not 0 <= value <= 86400:
+        raise argparse.ArgumentTypeError("Expected seconds in the range 0..86400")
+    return value
+
+
+def wait_for(transport, seconds, interval, initial, observe, pending):
+    if not seconds:
+        return observe()
+    deadline = time.monotonic() + seconds
+    http = isinstance(transport, HttpHub)
+    if http:
+        previous = transport.read_delays, transport.read_deadline
+        transport.read_delays, transport.read_deadline = (1, 2, 4, 8), deadline
+    result = initial
+    try:
+        while time.monotonic() < deadline:
+            result = observe()
+            if result["state"] not in pending:
+                break
+            time.sleep(max(0, min(interval, deadline - time.monotonic())))
+    except ReadDeadline:
+        pass
+    finally:
+        if http:
+            transport.read_delays, transport.read_deadline = previous
+    return result
+
+
+def send_once(connect, transport, code, purpose, dest, data, parent):
+    digest = sha(canonical([dest, data, parent]))
+    with closing(connect()) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS enroll_outbox
+                   (code TEXT, purpose TEXT, digest TEXT, receipt TEXT, PRIMARY KEY(code,purpose))""")
+        fresh = db.execute("INSERT OR IGNORE INTO enroll_outbox VALUES (?,?,?,NULL)",
+                           (code, purpose, digest)).rowcount
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        prior, rid = db.execute("SELECT digest,receipt FROM enroll_outbox WHERE code=? AND purpose=?",
+                                (code, purpose)).fetchone()
+        need(prior == digest, "Conflicting enrollment action")
+        if rid:
+            return rid
+        if not fresh:
+            found = [r["id"] for r in transport.history(channel=dest, thread_id=code, limit=200)["items"]
+                     if r["payload"] == data and r["reply_to"] == parent]
+            need(len(found) == 1, "Uncertain external result; inspect history before issuing a replacement invitation")
+            rid = found[0]
+        else:
+            rid = transport.post(dest, data, parent)["id"]
+        db.execute("UPDATE enroll_outbox SET receipt=? WHERE code=? AND purpose=?", (rid, code, purpose))
+        return rid
+
+
+CONTROL = ("type", "version", "thread_id", "invite_id", "master_id", "agent_id", "report_id", "nonce")
+
+
+def answer_ping(transport, connect, code, old):
+    agent = old["report"]["agent_id"]
+    rows = transport.history(channel="bus:inbox:" + agent, thread_id=code, limit=200)["items"]
+    expected = dict(version=1, thread_id=code, invite_id=old["report"]["invite_id"], master_id=old["master"],
+                    agent_id=agent, report_id=old["report_id"])
+    for welcome in rows:
+        w = welcome["payload"]
+        if w.get("type") != "enroll_welcome" or welcome["reply_to"] != old["report_id"]:
+            continue
+        authenticate(w, old["key"], CONTROL)
+        details = dict(expected, nonce=w["nonce"])
+        need(w == signed(old["key"], type="enroll_welcome", **details), "Welcome binding mismatch")
+        wanted = signed(old["key"], type="enroll_ping", **details)
+        for ping in rows:
+            if ping["reply_to"] == welcome["id"] and ping["payload"] == wanted:
+                rid = send_once(connect, transport, code, "pong", "bus:inbox:" + old["master"],
+                                signed(old["key"], type="enroll_pong", **details), ping["id"])
+                transport.ack([welcome["id"], ping["id"]])
+                return {"state": "ping_answered", "pong_id": rid}
+    return {"state": "awaiting_welcome_and_ping"}
+
+
+INBOX_TITLE = "📮 Agent Bus Inbox"
+INBOX_USAGE = (
+    "**重要提醒：永远不要在置顶的 " + INBOX_TITLE + " 中下达项目指令或展开业务讨论。"
+    "监听会话改名后也一样。业务上下文会影响指令同步与自动监听。**\n\n"
+    "在其他日常或项目聊天中复制下面这句，填入收件人、项目和要求，由获准派单的身份发送：\n"
+    "\n```text\n请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。\n```\n\n"
+    "执行者在登记的项目聊天里工作和回报：完成后向原发件人回复 done，遇到高风险先暂停并上报 blocked。"
+    "两种回报都用 `--reply-to <来信传输ID>` 关联原任务。Worker 的 blocked 默认送负责人；"
+    "原任务来自负责人或触及安全红线时另送 human。新发现的红线用 `--safety-effect` 标明。"
+)
+
+
+def standby_guide(config, skill_root, *, created=False):
+    watch = [sys.executable, "-I", "-B", "-X", "utf8", str(Path(skill_root) / "scripts/bus.py"),
+             "--config", str(config), "watch"]
+    purpose = "独立收件箱只守信、转交到登记项目并记录回执，项目工作留在项目聊天。展示名随时可改。"
+    launch = ("请先核实这份配置是否已有 watch 或 daemon，已有监听时复用。Antigravity 可先预演本机参数 "
+              + json.dumps(watch[:-1] + ["inbox","activate","--harness","antigravity"], ensure_ascii=False)
+              + "，仅在宿主支持且我明确确认创建、置顶和启动后加 --apply。其他 GUI 或手动操作时，请展示步骤并等我明确确认，"
+              "再新建无业务项目的独立会话，命名为 " + INBOX_TITLE + " 并置顶或星标。"
+              "在该会话中按以下 JSON 参数数组启动可通知会话的后台 watch，路径逐项按数据传入："
+              + json.dumps(watch, ensure_ascii=False) + "。来信按登记项目转交，取得交付回执后归档，再次等待。"
+              "请将创建、置顶、开始等待的实际结果分别告诉我；宿主无法唤醒聊天时，说明还需人工值守。")
+    switch = ("若当前宿主和系统支持 OS daemon，随时可要求“关掉置顶窗口切纯后台 daemon”。"
+              "确认切换后先停止 watch 和自动重启等待，核实已退出，再用同一配置启动并验证唯一后台监听。"
+              "关停并归档可见收件箱后，侧边栏将不再显示它。沿用项目、配置和投递账本。")
+    summary = "已创建独立收件箱；置顶和 watch 启动待宿主回执确认。" if created else "已给出置顶收件箱的启动句。"
+    return dict(state="created" if created else "guidance_only", recommended_title=INBOX_TITLE, watch_argv=watch, launch_prompt=launch,
+                original_chat=INBOX_USAGE + "\n\n" + summary + purpose + switch
+                + "下一步可邀请另一台设备、登记本机项目，或在授权项目内发送测试任务。")
+
+
+def check_handshake(config, transport, code, seconds, skill_root=None):
+    check_code(code)
+    old = load_local(journal_path(config), code)
+    cfg = json.loads(config.read_bytes())
+    need(old and old["state"] == "reported" and old["report"]["agent_id"] == cfg["identity"] and
+         old["master"] == cfg.get("coordinator_id") and old["config"]["transport"] == cfg["transport"] and
+         old["config"]["state_dir"] == cfg["state_dir"], "No matching local winning claim for this Worker and transport")
+    # Share the installed station's durable outbox, including receipts from earlier releases.
+    state = local_path(config.parent / cfg["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    ledger = local_path(state / (sha(encode([cfg["identity"], cfg["transport"]])) + ".sqlite3"))
+    def observe():
+        return answer_ping(transport, lambda: sqlite3.connect(ledger, timeout=10), code, old)
+    waiting = {"state": "awaiting_welcome_and_ping"}
+    result = wait_for(transport, seconds, 1, waiting, observe, {waiting["state"]})
+    if result["state"] == "ping_answered":
+        result["standby"] = standby_guide(config, skill_root or old["target"])
+        if seconds:
+            return dict(result, state="connected", report_id=old["report_id"])
+    return result
+
+
+def after_report(config, transport, args, old, result):
+    seconds = getattr(args, "wait_seconds", 0)
+    if not seconds:
+        return result
+    receipt = check_handshake(config, transport, args.code, seconds)
+    if receipt["state"] == "awaiting_welcome_and_ping":
+        receipt = {"state": "reported_awaiting_approval"}
+    return dict(result, installed=old["target"], worker_config=str(config)) | receipt
+
+
+def claim(args):
+    check_code(args.code)
+    need(identifier(args.master_id) and len(args.expected_sha256) == 64 and
+         all(c in "0123456789abcdef" for c in args.expected_sha256), "Trusted master ID and SHA-256 are required")
+    need(not args.resume or args.apply, "Resume requires explicit --apply")
+    config = local_path(args.worker_config) if args.worker_config else None
+    token_file = getattr(args, "token_file", None)
+    t = connection(args.hub_url, not args.apply, token_file, config.parent if config else None)
+    journal = local_path(journal_path(config)) if config else None
+    old = load_local(journal, args.code) if args.resume and journal else None
+    if args.resume:
+        need(old and old["endpoint"] == args.hub_url and old["report"]["invite_id"] == args.invite_id and old["sha256"] == args.expected_sha256 and
+             old["master"] == args.master_id, "No matching local ownership journal")
+        need(old["state"] in ("won", "posting", "reported"), "Archive outcome uncertain or lost; use a fresh invite")
+        if old["state"] == "reported":
+            return after_report(config, t, args, old, {"state": "already_reported", "report_id": old["report_id"]})
+        raw = base64.b64decode(old["package"], validate=True)
+        need(sha(raw) == args.expected_sha256, "Journal archive mismatch")
+        files = archive_files(raw)
+    else:
+        row, raw, files = one_invitation(t, args)
+        target = local_path(Path(args.install_root) / "cg0x-agent-bus") if args.install_root else None
+        if target and config:
+            if token_file is not None:
+                key_path = local_path(config.parent / token_file)
+                need(key_path != target and target not in key_path.parents and key_path != config,
+                     "Keep the token outside the skill and separate from config")
+            need(target not in config.parents and config != target and config not in target.parents,
+                 "Keep config and enrollment journal outside the skill")
+        data = dict(type="enroll_report", version=1, thread_id=args.code, invite_id=row["id"], sha256=sha(raw),
+                    master_id=args.master_id, agent_id=args.agent_id, harness=args.harness, os=platform.system(),
+                    projects=args.project, strengths=args.strengths, dispatch_mode="manual")
+        if args.agent_id is not None:
+            report_fields(data)
+        preview = {"state": "verified", "sha256": sha(raw), "bytes": len(raw), "files": sorted(files),
+                   "expires_at": row["payload"]["expires_at"], "python": platform.python_version(),
+                   "os": platform.system(), "install_target": str(target) if target else None,
+                   "target_exists": target.exists() if target else None, "config_exists": config.exists() if config else None,
+                   "worker_config": str(config) if config else None, "journal": str(journal) if journal else None,
+                   "target_parent_writable": writable_parent(target) if target else None,
+                   "config_parent_writable": writable_parent(config) if config else None,
+                   "expected_agent": row["payload"]["expected_agent"], "planned_report": data,
+                   "planned_config": trusted_config(args, data) if args.agent_id else None}
+        if not args.apply:
+            return preview
+        need(config and target and args.agent_id, "Apply needs --worker-config, --install-root and --agent-id")
+        need(not config.exists() and not target.exists(), "Choose a fresh worker config and installation target")
+        need(writable_parent(config) and writable_parent(target), "Choose writable local destinations")
+        key = os.environ.get("AGENT_BUS_INVITE_PROOF", "")
+        need(len(key) == 64 and len(bytes.fromhex(key)) == 32, "Set the one-use proof from the trusted handoff")
+        report = signed(key, **data)
+        old = dict(state="claiming", endpoint=args.hub_url, master=args.master_id, sha256=sha(raw),
+                   target=str(target), report=report, key=key, package=base64.b64encode(raw).decode(),
+                   invite_digest=sha(canonical(row["payload"])), issued=row["payload"]["issued_at"],
+                   expires=row["payload"]["expires_at"], config=trusted_config(args, report))
+        config.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(journal, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(descriptor)
+        with closing(sqlite3.connect(journal, timeout=15)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS claims(code TEXT PRIMARY KEY,document BLOB NOT NULL)")
+            unique = db.execute("INSERT OR IGNORE INTO claims VALUES (?,?)", (args.code, canonical(old))).rowcount
+            need(unique == 1, "Local claim already exists; inspect it before using --resume")
+        if os.name != "nt":
+            journal.chmod(0o600)
+        need(time.time() < row["payload"]["expires_at"], "Invitation expired before archive")
+        ack = t.ack([row["id"]])
+        if ack != {"deleted": 0, "acked": 1}:
+            change_claim(journal, args.code, old, dict(old, state="lost", key="", package=""))
+            raise ValueError("Invitation already claimed; no installation rights")
+        old = change_claim(journal, args.code, old, dict(old, state="won"))
+    if old["state"] == "won":
+        archived = t.history(channel="bus:enroll:" + args.code, thread_id=args.code, status="acked", limit=2)["items"]
+        need(any(r["id"] == args.invite_id and old["issued"] <= r["acked_at"] < old["expires"] and
+                 sha(canonical(r["payload"])) == old["invite_digest"] for r in archived),
+             "No matching archive within the invitation lifetime; inspect history before installation")
+    target = local_path(old["target"])
+    install_files(target, files)
+    cfg = canonical(old["config"])
+    if config.exists():
+        need(config.read_bytes() == cfg, "Worker config has changed; refusing overwrite")
+    else:
+        with tempfile.NamedTemporaryFile(dir=config.parent, delete=False) as out:
+            new_file = Path(out.name)
+            out.write(cfg)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(new_file, config)
+        finally:
+            new_file.unlink(missing_ok=True)
+    report = old["report"]
+    dest = "bus:inbox:" + old["master"]
+    if old["state"] == "posting":
+        rows = t.history(channel=dest, thread_id=args.code, limit=200)["items"]
+        found = [r["id"] for r in rows if r["payload"] == report and r["reply_to"] == report["invite_id"]]
+        need(len(found) == 1, "Report outcome uncertain; inspect history or use a new invitation")
+        rid = found[0]
+    else:
+        old = change_claim(journal, args.code, old, dict(old, state="posting"))
+        rid = t.post(dest, report, report["invite_id"])["id"]
+    change_claim(journal, args.code, old, dict(old, state="reported", report_id=rid, package=""))
+    result = {"state": "reported", "report_id": rid, "installed": str(target), "worker_config": str(config)}
+    return after_report(config, t, args, old, result)
+
+
+def claim_args(parser):
+    for name in ("hub-url", "code", "expected-sha256", "master-id", "invite-id"):
+        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--agent-id")
+    parser.add_argument("--harness", default="manual")
+    parser.add_argument("--strengths", default="")
+    parser.add_argument("--project", action="append", default=[])
+    for name in ("install-root", "worker-config", "package-file", "token-file"):
+        parser.add_argument("--" + name, type=Path)
+    parser.add_argument("--trusted-skill-url")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--wait-seconds", type=duration, default=0)
+    parser.add_argument("--resume", action="store_true")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    claim_args(parser)
+    try:
+        print(json.dumps(claim(parser.parse_args()), ensure_ascii=False, indent=2))
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, zipfile.BadZipFile) as exc:
+        sys.exit(str(exc))

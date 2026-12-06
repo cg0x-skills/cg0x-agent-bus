@@ -1,0 +1,2328 @@
+"""Offline protocol, adapter and distribution checks. Run with unittest or pytest."""
+import argparse
+import ast
+import base64
+import ctypes
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, redirect_stdout
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.metadata
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib import error, parse
+import uuid
+import warnings
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "assets"))
+import bus
+import claim
+import enrollment
+import hub_server
+import maintenance
+import transports
+
+
+def run_cli(cfg, *args, timeout=10):
+    return subprocess.run([sys.executable, "-B", "-X", "utf8", str(ROOT / "scripts" / "bus.py"),
+                           "--config", str(cfg), *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                          encoding="utf-8")
+
+
+def powershell51(script, env, data=b"", cwd=None):
+    kernel = ctypes.windll.kernel32
+    page = kernel.GetConsoleCP() or kernel.GetOEMCP()
+    setup = """
+import ctypes, subprocess, sys
+k = ctypes.windll.kernel32
+page = int(sys.argv[1])
+assert k.SetConsoleCP(page) and k.SetConsoleOutputCP(page)
+sys.exit(subprocess.call(sys.argv[2:]))
+"""
+    check = ("if ([Console]::InputEncoding.CodePage -ne " + str(page) +
+             " -or [Console]::OutputEncoding.CodePage -ne " + str(page) + ") {throw 'Unexpected code page'}\n")
+    encoded = base64.b64encode((check + script).encode("utf-16-le")).decode()
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    return subprocess.run([sys.executable, "-I", "-B", "-c", setup, str(page), str(shell), "-NoProfile",
+                           "-NonInteractive", "-EncodedCommand", encoded], env=env, cwd=cwd, input=data,
+                          capture_output=True, timeout=30, startupinfo=startup,
+                          creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+
+class Fixture(unittest.TestCase):
+    def assert_usage_notice(self, text):
+        warning = "**重要提醒：永远不要在置顶的 📮 Agent Bus Inbox 中下达项目指令或展开业务讨论。"
+        template = "请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。"
+        start = text.index(warning)
+        example = text.index(template, start)
+        self.assertIn("改名", text[start:example])
+        self.assertIn("影响指令同步与自动监听。**", text[start:example])
+        self.assertIn("其他日常或项目聊天", text[start:example])
+        self.assertIn("--reply-to <来信传输ID>", text[example:])
+        self.assertIn("高风险先暂停", text[example:])
+        self.assertIn("blocked 默认送负责人", text[example:])
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.base = json.loads(bus.EXAMPLE.read_text(encoding="utf-8"))
+        self.base["transport"] = {"type": "local-dir", "directory": "mail"}
+        self.a, self.b = self.configure("planner"), self.configure("reviewer")
+        self.token = secrets.token_urlsafe()
+
+    def configure(self, identity):
+        cfg = dict(self.base, identity=identity, state_dir=identity + "-state")
+        cfg["role"] = "coordinator" if identity == cfg.get("coordinator_id", "human") else "worker"
+        path = self.root / (identity + ".json")
+        path.write_bytes(transports.encode(cfg))
+        return bus.Bus(path)
+
+    def task(self, **kwargs):
+        args = dict(to="reviewer", project="example", kind="task", operation="review", body="一封完整的信")
+        rid = self.a.send(**dict(args, **kwargs))["id"]
+        self.b.poll()
+        return rid
+
+    @contextmanager
+    def service(self, token):
+        srv = hub_server.server(self.root / "hub", token, 0)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield "http://" + srv.server_address[0] + ":" + str(srv.server_port)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join()
+
+    def automated(self, adapter):
+        p = self.base["projects"]["example"]
+        p.update(workspace_trusted=True, adapter=adapter)
+        self.b = self.configure("reviewer")
+
+
+class OperatorTests(Fixture):
+    def test_isolated_entrypoint_help_and_doctor(self):
+        (self.root / "enrollment.py").write_text("raise AssertionError('unexpected cwd import')", encoding="utf-8")
+        for argv in (["--help"], ["--config", str(self.b.file), "doctor"]):
+            with self.subTest(args=argv):
+                result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "scripts/bus.py"), *argv],
+                                        cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["identity"], "reviewer")
+
+    def test_file_and_stdin_bytes_and_limits(self):
+        content = '  已检查：“# Web Project”\r\n"quoted" $var\n\r尾部空格  '.encode()
+        path = self.root / "body.txt"
+        path.write_bytes(content)
+        cmd = [sys.executable, "-B", str(ROOT / "scripts/bus.py"), "--config", str(self.a.file),
+               "send", "--to", "reviewer", "--project", "example"]
+        for args in (["--body-file", str(path)], ["--body", "-"]):
+            result = subprocess.run(cmd + args, input=content, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.b.transport.history(channel="bus:reviewer")["items"]
+        self.assertEqual([r["payload"]["body"].encode() for r in rows], [content, content])
+        for args, data in (([], b""), (["--body", "-", "--body-file", str(path)], content),
+                           (["--body", "-", "--body", "replacement"], content),
+                           (["--body", "-"], b""), (["--body", "-"], b"\xff"),
+                           (["--body", "-"], b"x" * 16384), (["--body", "-"], b"x" * 16385)):
+            with self.subTest(args=args, size=len(data)):
+                result = subprocess.run(cmd + args, input=data, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self.b.transport.history(channel="bus:reviewer")["items"]), 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell 5.1 integration")
+    def test_powershell51_file_and_utf8_pipeline_to_http_history(self):
+        content = '  已只读检查 README.md：内容为“# Web Project”。\r\n"ASCII" $var\n末行  '.encode()
+        path = self.root / "body.txt"
+        path.write_bytes(b"\xef\xbb\xbf" + content)
+        script = """
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {throw 'Expected Windows PowerShell 5.1'}
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+$argvBus = @('-I','-B','-X','utf8',$env:TEST_BUS_SCRIPT,'--config',$env:TEST_BUS_CONFIG,'send','--to','reviewer','--project','example')
+& $env:TEST_BUS_PYTHON @argvBus --body-file $env:TEST_BUS_BODY
+if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+$content = [IO.File]::ReadAllText($env:TEST_BUS_BODY, $OutputEncoding)
+$content | & $env:TEST_BUS_PYTHON -I -B -X utf8 -c 'import sys;print(sys.stdin.buffer.read().hex())'
+$content | & $env:TEST_BUS_PYTHON @argvBus --body -
+if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+$OutputEncoding = [Text.Encoding]::UTF8
+$content | & $env:TEST_BUS_PYTHON -I -B -X utf8 -c 'import sys;print(sys.stdin.buffer.read().hex())'
+$content | & $env:TEST_BUS_PYTHON @argvBus --body -
+exit $LASTEXITCODE
+"""
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token):
+            self.base["transport"] = {"type": "http-hub", "url": url}
+            master = self.configure("planner")
+            env = dict(os.environ, TEST_BUS_SCRIPT=str(ROOT / "scripts/bus.py"), TEST_BUS_PYTHON=sys.executable,
+                       TEST_BUS_CONFIG=str(master.file), TEST_BUS_BODY=str(path))
+            result = powershell51(script, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            file_receipt, unsigned, plain_receipt, signed, bom_receipt = result.stdout.splitlines()
+            self.assertEqual(bytes.fromhex(unsigned.decode()), content + b"\r\n")
+            self.assertEqual(bytes.fromhex(signed.decode()), b"\xef\xbb\xbf" + content + b"\r\n")
+            ids = [json.loads(line)["id"] for line in (file_receipt, plain_receipt, bom_receipt)]
+            rows = master.transport.history(channel="bus:reviewer", order="asc")["items"]
+            self.assertEqual(ids, [r["id"] for r in rows])
+            self.assertEqual([r["payload"]["body"].encode() for r in rows], [content, content + b"\r\n", content + b"\r\n"])
+
+    def test_remove_only_first_utf8_signature(self):
+        bom = "\ufeff".encode()
+        body = "  “#”\ufeff\r\n  \n".encode()
+        file = self.root / "body.txt"
+        cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "scripts/bus.py"), "--config", str(self.a.file),
+               "send", "--to", "reviewer", "--project", "example"]
+        for raw, expected in [(bom, None), (bom + bom + body, bom + body), (bom + body, body), (body, body)]:
+            file.write_bytes(raw)
+            for args in (["--body-file", str(file)], ["--body", "-"]):
+                with self.subTest(bytes=len(raw), source=args[0]):
+                    run = subprocess.run(cmd + args, input=raw, capture_output=True)
+                    if expected is None:
+                        self.assertNotEqual(run.returncode, 0)
+                    else:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        row, = self.b.transport.history(channel="bus:reviewer", limit=1)["items"]
+                        self.assertEqual(row["id"], json.loads(run.stdout)["id"])
+                        self.assertEqual(row["payload"]["body"].encode(), expected)
+
+    def test_remote_project_addresses_recipient_only(self):
+        self.base["roster"]["reviewer"]["projects"] = ["web"]
+        self.base["projects"] = {"core": self.base["projects"]["example"]}
+        master = self.configure("planner")
+        master.send("reviewer", "web", "task", "review", "test")
+        self.assertNotIn("web", master.cfg["projects"])
+        self.assertEqual(self.b.poll()["items"][0]["payload"]["project"], "web")
+        for to, project in (("reviewer", "ghost"), ("human", "web")):
+            with self.assertRaisesRegex(ValueError, "Unregistered project"):
+                master.send(to, project, "task", "review", "test")
+        self.base["projects"]["web"] = self.base["projects"]["core"]
+        human = self.configure("human")
+        rid = human.send("planner", "web", "task", "review", "test")["id"]
+        master.poll()
+        with patch.object(master, "adapter", side_effect=AssertionError("unexpected adapter")):
+            self.assertEqual(master.deliver(rid)["reason"], "project_or_sender_unregistered")
+        for invalid in ("web", ["web", "web"], ["../folder"]):
+            self.base["roster"]["reviewer"]["projects"] = invalid
+            with self.assertRaises(ValueError):
+                self.configure("planner")
+
+    def test_local_project_peer_add_and_least_privilege(self):
+        cfg = self.b.file
+        before = json.loads(cfg.read_bytes())
+        def invoke(*args, ok=True):
+            result = run_cli(cfg, *args)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+        invoke("peer", "add", "--agent", "gamma", "--strengths", "analysis", "--project", "data")
+        new = json.loads(cfg.read_bytes())
+        self.assertEqual(new["projects"], before["projects"])
+        self.assertFalse(new["allow_worker_to_worker_task"])
+        self.assertEqual(new["agents"], before["agents"] + ["gamma"])
+        self.assertEqual(new["roster"]["gamma"], dict(role="worker", strengths="analysis", projects=["data"]))
+        invoke("peer", "add", "--agent", "gamma", ok=False)
+        invoke("peer", "add", "--agent", "human", ok=False)
+        invoke("peer", "add", "--agent", "other", "--role", "coordinator", ok=False)
+        add = ["project", "add", "--alias", "web", "--sender", "gamma", "--sender", "planner", "--workspace"]
+        invoke(*add, str(self.root))
+        stored = cfg.read_bytes()
+        project = json.loads(stored)["projects"]["web"]
+        self.assertEqual(project["workspace"], str(self.root))
+        self.assertEqual(project["senders"], ["gamma", "planner"])
+        self.assertEqual(project["adapter"], {"type": "manual"})
+        self.assertFalse(project["workspace_trusted"])
+        self.assertEqual(project["operations"]["review"]["effect"], "routine")
+        invoke(*add, str(self.root), ok=False)
+        for extra in ([str(cfg)], [str(self.root / "missing")], [str(self.root), "--operation", "git-push"],
+                      [str(self.root), "--sender", "unregistered"]):
+            invoke(*add, *extra, "--replace", ok=False)
+        link = self.root / "link"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(self.root / "mail")],
+                           stdin=subprocess.DEVNULL, capture_output=True, check=True)
+        else:
+            link.symlink_to(self.root / "mail", target_is_directory=True)
+        invoke(*add, str(link), "--replace", ok=False)
+        self.assertEqual(cfg.read_bytes(), stored)
+        invoke(*add, str(self.root), "--replace", "--operation", "inspect")
+        self.assertEqual(set(json.loads(cfg.read_bytes())["projects"]["web"]["operations"]), {"inspect"})
+
+    def test_unknown_sender_stays_pending_until_operator_review(self):
+        cfg = self.b.file
+        local_before = json.loads(cfg.read_bytes())
+        self.base["agents"].append("gamma")
+        gamma = self.configure("gamma")
+        rid = gamma.send("reviewer", "example", "task", "review", "review")["id"]
+        self.b.poll()
+        with self.assertRaisesRegex(ValueError, "Unknown sender"):
+            self.b.deliver(rid)
+        self.assertEqual(self.b.poll()["items"][0]["id"], rid)
+        result = run_cli(cfg, "peer", "add", "--agent", "gamma")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receiver = bus.Bus(cfg)
+        self.assertEqual(receiver.deliver(rid, dry=True)["reason"], "unauthorized_task_sender")
+        self.assertEqual(receiver.cfg["projects"], local_before["projects"])
+        self.assertEqual(receiver.ack([rid]), {"acked": 1, "deleted": 0})
+        self.assertEqual(receiver.poll()["items"], [])
+
+    def test_config_replace_revalidates_after_windows_sharing_conflict(self):
+        node = self.a
+        base = node.bound_config()
+        before = claim.sha(claim.canonical(base))
+        changed = dict(base, max_hops=3)
+        busy = PermissionError("Configuration in use")
+        busy.winerror = 5
+        replace = os.replace
+        calls = []
+
+        def busy_once(source, target):
+            calls.append(target)
+            if len(calls) == 1:
+                raise busy
+            replace(source, target)
+
+        with patch.object(os, "replace", side_effect=busy_once):
+            node.replace_config(changed, before)
+        self.assertEqual(calls, [node.file, node.file])
+        self.assertEqual(node.bound_config(), changed)
+
+        def edit_during_conflict(source, target):
+            target.write_bytes(claim.canonical(base))
+            raise busy
+
+        with patch.object(os, "replace", side_effect=edit_during_conflict) as attempt:
+            with self.assertRaisesRegex(ValueError, "Concurrent operator edit"):
+                node.replace_config(base, claim.sha(claim.canonical(changed)))
+        self.assertEqual(attempt.call_count, 1)
+        self.assertEqual(node.bound_config(), base)
+
+    def test_concurrent_operator_edits_survive_without_hub_credentials(self):
+        self.base["transport"] = {"type": "http-hub", "url": "http://localhost"}
+        with patch.dict(os.environ, HUB_TOKEN=self.token):
+            cfg = self.configure("planner").file
+        with patch.dict(os.environ, HUB_TOKEN=""), ThreadPoolExecutor(2) as pool:
+            tasks = [pool.submit(run_cli, cfg, "peer", "add", "--agent", "gamma"),
+                     pool.submit(run_cli, cfg, "project", "add", "--alias", "web", "--workspace", str(self.root),
+                                 "--sender", "planner")]
+            for task in tasks:
+                result = task.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+        updated = json.loads(cfg.read_bytes())
+        self.assertIn("gamma", updated["roster"])
+        self.assertIn("web", updated["projects"])
+
+
+class ProtocolTests(Fixture):
+    def test_local_archive_persistence_utf8_and_history(self):
+        rid = self.task(artifact=str(uuid.uuid4()))
+        item = self.b.poll()["items"][0]
+        self.assertEqual(item["id"], rid)
+        self.assertEqual(item["payload"]["body"], "一封完整的信")
+        self.assertEqual(self.b.ack([rid]), {"deleted": 0, "acked": 1})
+        reloaded = bus.Bus(self.b.file)
+        self.assertEqual(reloaded.poll()["items"], [])
+        self.assertEqual(reloaded.ack([rid])["acked"], 0)
+        history = reloaded.transport.history(thread_id=item["payload"]["thread_id"])["items"]
+        self.assertEqual(history[0]["status"], "acked")
+        self.assertIsInstance(history[0]["acked_at"], float)
+
+    def test_atomic_concurrent_writers_and_fifo_batch(self):
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            ids = list(pool.map(lambda n: self.a.send("reviewer", "example", "fyi", "review", str(n))["id"], range(15)))
+        batch = self.b.poll(4)
+        self.assertEqual(batch["remaining"], 11)
+        rows = self.b.poll(20)["items"]
+        self.assertEqual(set(ids), {r["id"] for r in rows})
+        self.assertEqual(rows, sorted(rows, key=lambda r: r["created_at"]))
+        self.assertEqual({r["payload"]["body"] for r in rows}, {str(i) for i in range(15)})
+
+    def test_reply_uses_parent_transport_id_and_thread(self):
+        rid = self.task()
+        child = self.b.send("planner", "example", "answer", "review", "完整答复", parent=rid)["id"]
+        row = self.a.poll(reply_to=rid)["items"][0]
+        self.assertEqual((row["id"], row["payload"]["hop"]), (child, 1))
+        self.assertEqual(row["payload"]["thread_id"], self.b.lookup(rid)["payload"]["thread_id"])
+        self.assertEqual(self.a.deliver(child, dry=True)["decision"], "manual")
+
+    def test_terminal_messages_never_reply(self):
+        for kind in sorted(bus.TERMINAL):
+            with self.subTest(kind=kind):
+                rid = self.task(kind=kind)
+                self.assertEqual(self.b.deliver(rid)["decision"], "notice")
+                with self.assertRaises(ValueError):
+                    self.b.send("planner", "example", "answer", "review", "reply", parent=rid)
+        self.assertEqual(self.a.poll()["items"], [])
+
+    def test_last_hop_blocks_without_extra_mail(self):
+        self.a.maximum = 1
+        rid = self.task(operation="external-send")
+        self.assertEqual(self.b.deliver(rid)["decision"], "blocked-at-hop-limit")
+        with self.assertRaises(ValueError):
+            self.b.send("planner", "example", "answer", "review", "reply", parent=rid)
+        self.assertEqual(self.a.poll()["items"], [])
+
+    def test_sender_cannot_choose_argv_or_self_route(self):
+        with self.assertRaises(ValueError):
+            self.a.send("planner", "example", "task", "review", "x")
+        row = self.b.lookup(self.task())
+        row["payload"]["argv"] = ["untrusted"]
+        with self.assertRaises(ValueError):
+            self.b.route(row)
+
+    def test_reserved_operation_and_unknown_operation(self):
+        for op in sorted(bus.RESERVED | {"unconfigured"}):
+            with self.subTest(op=op):
+                rid = self.task(operation=op)
+                self.assertEqual(self.b.deliver(rid)["decision"], "blocked")
+                self.assertEqual(self.b.deliver(rid)["decision"], "already-delivered")
+                reply = self.a.poll(reply_to=rid)["items"]
+                self.assertEqual(len(reply), 1)
+                self.assertEqual(reply[0]["payload"]["kind"], "blocked")
+
+    def test_unregistered_project_sends_blocked(self):
+        self.a.cfg["projects"]["other"] = {}
+        rid = self.task(project="other")
+        self.assertEqual(self.b.deliver(rid)["decision"], "blocked")
+        self.assertEqual(self.a.poll()["items"][0]["payload"]["kind"], "blocked")
+
+    def test_sender_registry_and_forged_parent(self):
+        row = self.b.lookup(self.task())
+        for update in [{"from": "stranger"}, {"to": "elsewhere"}, {"hop": 1}, {"max_hops": 15}]:
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.b.route(dict(row, payload=dict(row["payload"], **update)))
+        with self.assertRaises(ValueError):
+            self.b.route(dict(row, reply_to=row["id"]))
+
+    def test_untrusted_workspace_blocks_before_adapter(self):
+        self.automated({"type": "codex"})
+        self.b.cfg["projects"]["example"]["workspace_trusted"] = False
+        with patch.object(self.b, "adapter") as adapter:
+            self.assertEqual(self.b.deliver(self.task())["decision"], "blocked")
+            adapter.assert_not_called()
+
+    def test_init_exclusive_and_manual_dry_run(self):
+        cfg = self.root / "new.json"
+        self.assertEqual(run_cli(cfg, "init").returncode, 0)
+        initialized = json.loads(cfg.read_bytes())
+        self.assertEqual((initialized["role"], initialized["coordinator_id"], initialized["allow_worker_to_worker_task"]),
+                         ("worker", "planner", False))
+        self.assertIn("strengths", initialized["roster"]["reviewer"])
+        initialized["state_dir"] = "operator-selected"
+        cfg.write_bytes(transports.encode(initialized))
+        self.assertNotEqual(run_cli(cfg, "init").returncode, 0)
+        self.assertEqual(json.loads(cfg.read_bytes()), initialized)
+        rid = self.task()
+        self.assertEqual(json.loads(run_cli(self.b.file, "dispatch", rid, "--dry-run").stdout)["decision"], "manual")
+        self.assertNotEqual(run_cli(self.b.file, "daemon", "--once").returncode, 0)
+        self.assertEqual(self.b.poll()["items"][0]["id"], rid)
+
+    def test_watch_waits_wakes_and_returns_complete_body(self):
+        args = [sys.executable, "-B", str(ROOT / "scripts/bus.py"), "--config", str(self.b.file),
+                "watch", "--interval", "0.02"]
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                time.sleep(0.18)
+                self.assertIsNone(proc.poll())
+                body = "一行完整文字\n" * 180
+                self.task(body=body)
+                out, err = proc.communicate(timeout=7)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(json.loads(out.decode())["items"][0]["payload"]["body"], body)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_real_fixed_command_and_daemon_archive(self):
+        worker = self.root / "receiver.py"
+        worker.write_text("import json,sys\nrow=json.loads(sys.stdin.buffer.read().decode())\n"
+                          "sys.stdout.buffer.write(row['payload']['body'].encode('utf-8'))\n", encoding="utf-8")
+        self.automated({"type": "command", "argv": [sys.executable, str(worker)]})
+        rid = self.task(body="literal $(not-a-command)")
+        result = run_cli(self.b.file, "daemon", "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        self.assertEqual((self.b.state / (mid + ".receipt")).read_text(encoding="utf-8"), "literal $(not-a-command)")
+        self.assertEqual(self.b.poll()["items"], [])
+        self.assertEqual(self.b.deliver(rid)["decision"], "already-delivered")
+        self.assertEqual(json.loads(run_cli(self.b.file, "history", "--message-id", mid).stdout)["id"], rid)
+
+    def test_ambiguous_failure_no_auto_retry(self):
+        self.automated({"type": "command", "argv": [sys.executable]})
+        rid = self.task()
+        with patch.object(self.b, "adapter", side_effect=RuntimeError("uncertain")) as adapter:
+            with self.assertRaises(RuntimeError):
+                self.b.deliver(rid)
+            with self.assertRaises(ValueError):
+                self.b.deliver(rid)
+            self.assertEqual(adapter.call_count, 1)
+        self.assertEqual(len(self.b.poll()["items"]), 1)
+        with patch.object(self.b, "adapter", return_value=b"confirmed"):
+            self.assertTrue(self.b.deliver(rid, retry=True)["delivered"])
+
+    def test_duplicate_logical_id_and_collision(self):
+        rid = self.task(kind="fyi")
+        self.b.deliver(rid)
+        payload = self.b.lookup(rid)["payload"]
+        twin = self.a.transport.post("bus:reviewer", payload, None)["id"]
+        other = self.a.transport.post("bus:reviewer", dict(payload, body="changed"), None)["id"]
+        self.b.poll()
+        self.assertEqual(self.b.deliver(twin)["decision"], "already-delivered")
+        with self.assertRaises(ValueError):
+            self.b.deliver(other)
+
+    def test_manual_receipt_survives_adapter_change_and_duplicate(self):
+        rid = self.task()
+        p = self.b.lookup(rid)["payload"]
+        self.b.ack([rid])
+        duplicate = self.a.transport.post("bus:reviewer", p, None)["id"]
+        self.b.poll()
+        self.assertEqual(self.b.deliver(duplicate)["decision"], "already-delivered")
+        self.automated({"type": "command", "argv": [sys.executable]})
+        with patch.object(self.b, "adapter") as adapter:
+            self.assertEqual(self.b.deliver(rid)["decision"], "already-delivered")
+            self.assertEqual(self.b.deliver(duplicate)["decision"], "already-delivered")
+            adapter.assert_not_called()
+
+    def test_human_can_archive_misaddressed_item_only_in_own_channel(self):
+        good = self.task()
+        p = dict(self.b.lookup(good)["payload"], to="elsewhere")
+        bad = self.a.transport.post("bus:reviewer", p, None)["id"]
+        self.b.poll()
+        with self.assertRaises(ValueError):
+            self.b.deliver(bad)
+        self.assertEqual(self.b.ack([bad])["acked"], 1)
+        with self.assertRaises(ValueError):
+            self.a.ack([good])
+
+
+class RoleTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.base["agents"].append("writer")
+        self.base["projects"]["example"]["senders"].append("writer")
+        self.base["roster"]["writer"] = {"role": "coordinator", "strengths": "Drafts reports"}
+        self.a, self.b, self.c, self.h = [self.configure(i) for i in ("planner", "reviewer", "writer", "human")]
+
+    def receive(self, sender, kind="task", operation="review"):
+        rid = sender.send("reviewer", "example", kind, operation, "Review this document")["id"]
+        self.b.poll()
+        return rid
+
+    def notices(self, peer, rid):
+        rows = peer.poll(reply_to=rid)["items"]
+        for row in rows:
+            self.assertEqual(peer.deliver(row["id"])["decision"] in ("notice", "already-delivered"), True)
+        return rows
+
+    def test_worker_task_denied_on_actual_cli_daemon(self):
+        self.automated({"type": "command", "argv": [sys.executable, "-c", "raise RuntimeError('must not run')"]})
+        rid = self.receive(self.c)
+        self.assertEqual(self.b.deliver(rid, dry=True)["reason"], "unauthorized_task_sender")
+        result = run_cli(self.b.file, "daemon", "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.b.poll()["items"])
+        self.assertFalse(self.h.poll()["items"])
+        self.assertFalse(self.c.poll()["items"])
+        notices = self.notices(self.a, rid)
+        self.assertEqual(len(notices), 1)
+        p = notices[0]["payload"]
+        origin = self.b.lookup(rid)["payload"]
+        self.assertEqual(p["feedback"], dict(reason="unauthorized_task_sender", safety_effect=None,
+                                             origin_id=origin["message_id"], origin_sender="writer"))
+        self.assertEqual((p["thread_id"], p["hop"]), (origin["thread_id"], 1))
+        self.assertEqual(self.b.deliver(rid)["decision"], "already-delivered")
+        self.assertEqual(len(self.a.poll(reply_to=rid)["items"]), 1)
+
+    def test_rotation_takes_effect_on_reload_with_unchanged_roster(self):
+        self.base["coordinator_id"] = "writer"
+        self.b = self.configure("reviewer")
+        with patch.object(self.b, "adapter") as adapter:
+            old = self.receive(self.a)
+            self.assertEqual(self.b.deliver(old)["reason"], "unauthorized_task_sender")
+            adapter.assert_not_called()
+        self.assertEqual(len(self.notices(self.c, old)), 1)
+        self.assertFalse(self.h.poll()["items"])
+        self.assertEqual(self.b.deliver(self.receive(self.c), dry=True)["decision"], "manual")
+
+    def test_human_and_opt_in_worker_still_need_project_registration(self):
+        self.assertEqual(self.b.deliver(self.receive(self.h), dry=True)["decision"], "manual")
+        self.base["allow_worker_to_worker_task"] = True
+        self.automated({"type": "command", "argv": [sys.executable]})
+        with patch.object(self.b, "adapter", return_value=b"accepted") as adapter:
+            self.assertEqual(self.b.deliver(self.receive(self.c))["decision"], "dispatch")
+            adapter.assert_called_once()
+        self.b.cfg["projects"]["example"]["senders"].remove("human")
+        self.assertEqual(self.b.deliver(self.receive(self.h), dry=True)["reason"], "project_or_sender_unregistered")
+        rid = self.receive(self.c, operation="git-push")
+        self.assertEqual(self.b.deliver(rid)["reason"], "protected_effect")
+        self.assertEqual(len(self.notices(self.a, rid)), 1)
+        self.assertEqual(self.notices(self.h, rid)[0]["channel"], "bus:inbox:human")
+
+    def test_manual_block_copies_coordinator_origin_and_deduplicates(self):
+        rid = self.receive(self.a, kind="question")
+        args = ["send", "--kind", "blocked", "--project", "example", "--reply-to", rid, "--body", "Need input"]
+        receipts = [json.loads(run_cli(self.b.file, *args).stdout) for _ in range(2)]
+        self.assertEqual(receipts[0], receipts[1])
+        manager, human = self.notices(self.a, rid), self.notices(self.h, rid)
+        self.assertEqual((len(manager), len(human)), (1, 1))
+        self.assertNotEqual(manager[0]["payload"]["message_id"], human[0]["payload"]["message_id"])
+        self.assertEqual(manager[0]["payload"]["feedback"], human[0]["payload"]["feedback"])
+        with self.assertRaises(ValueError):
+            self.h.send("reviewer", "example", "done", "review", "reply", parent=human[0]["id"])
+
+    def test_general_project_block_without_human_and_safety_escalation(self):
+        for effect in (None, "external-send"):
+            rid = self.receive(self.c, kind="question")
+            result = dict(agent_bus_result=1, message_id=self.b.lookup(rid)["payload"]["message_id"],
+                          kind="blocked", body="external-send")
+            if effect:
+                result["safety_effect"] = effect
+            self.b.forward_result(self.b.lookup(rid), result)
+            self.b.forward_result(self.b.lookup(rid), result)
+            receipt = self.notices(self.a, rid)[0]["payload"]["feedback"]
+            self.assertEqual(receipt["safety_effect"], effect)
+            self.assertEqual(len(self.notices(self.h, rid)), int(bool(effect)))
+
+    def test_async_block_copies_human_and_obeys_hop_limit(self):
+        self.automated({"type": "codex", "mode": "queue", "thread": str(uuid.uuid4()), "executable": sys.executable})
+        for maximum in (1, 4):
+            self.c.maximum = maximum
+            rid = self.receive(self.c, kind="question")
+            mid = self.b.lookup(rid)["payload"]["message_id"]
+            with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"ok")):
+                self.b.deliver(rid)
+            self.b.ack([rid])
+            path = self.b.result_path(self.b.cfg["projects"]["example"], mid)
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(transports.encode(dict(agent_bus_result=1, message_id=mid, kind="blocked",
+                                                    safety_effect="funds", body="Approval needed")))
+            self.b.collect_results()
+            self.b.collect_results()
+            for peer in (self.a, self.h):
+                self.assertEqual(len(self.notices(peer, rid)), int(maximum > 1))
+
+    def test_human_as_coordinator_receives_single_copy(self):
+        self.base["coordinator_id"] = "human"
+        self.b, self.h = self.configure("reviewer"), self.configure("human")
+        rid = self.receive(self.h, operation="delete-data")
+        self.b.deliver(rid)
+        self.assertEqual(len(self.notices(self.h, rid)), 1)
+        self.assertFalse(self.a.poll()["items"])
+
+    def test_rework_uses_done_lineage_and_increments_hop(self):
+        rid = self.receive(self.a)
+        done = self.b.send("planner", "example", "done", "review", "Completed", parent=rid)["id"]
+        self.a.poll()
+        self.assertEqual(self.a.deliver(done)["decision"], "notice")
+        with self.assertRaises(ValueError):
+            self.a.send("reviewer", "example", "task", "review", "Again", parent=done)
+        job = self.a.send("reviewer", "example", "task", "review", "Verify appendix", rework=done)["id"]
+        self.b.poll()
+        item = self.b.lookup(job)
+        self.assertEqual(item["reply_to"], done)
+        self.assertEqual(item["payload"]["rework_of"], self.a.lookup(done)["payload"]["message_id"])
+        self.assertEqual(item["payload"]["hop"], 2)
+        self.assertEqual(item["payload"]["thread_id"], self.a.lookup(rid)["payload"]["thread_id"])
+        self.assertEqual(self.b.deliver(job, dry=True)["decision"], "manual")
+        repeated = self.a.send("reviewer", "example", "task", "review", "Verify appendix", rework=done)
+        self.assertEqual(repeated["id"], job)
+        self.assertEqual(len(self.b.poll(reply_to=done)["items"]), 1)
+        self.a.maximum = 2
+        with self.assertRaises(ValueError):
+            self.a.send("reviewer", "example", "task", "review", "Again", rework=done)
+
+    def test_partial_block_recovers_committed_post_without_duplicate(self):
+        rid = self.receive(self.a)
+        original = self.b.transport.post
+
+        def lose_human_receipt(target, payload, parent):
+            receipt = original(target, payload, parent)
+            if target == bus.channel("human"):
+                raise TimeoutError("receipt lost")
+            return receipt
+
+        args = (None, "example", "blocked", "review", "Need approval")
+        with patch.object(self.b.transport, "post", side_effect=lose_human_receipt):
+            with self.assertRaises(TimeoutError):
+                self.b.send(*args, parent=rid)
+        with patch.object(self.b.transport, "post", side_effect=AssertionError("duplicate")):
+            receipts = self.b.send(*args, parent=rid)
+        self.assertEqual(set(receipts["recipients"]), {"planner", "human"})
+        self.assertEqual(len(self.notices(self.a, rid)), 1)
+        self.assertEqual(len(self.notices(self.h, rid)), 1)
+
+    def test_uncommitted_leg_requires_confirmed_retry(self):
+        rid = self.receive(self.a)
+        args = (None, "example", "blocked", "review", "Need approval")
+        with patch.object(self.b.transport, "post", side_effect=TimeoutError("uncertain")):
+            with self.assertRaises(TimeoutError):
+                self.b.send(*args, parent=rid)
+        with self.assertRaises(ValueError):
+            self.b.send(*args, parent=rid)
+        self.assertEqual(len(self.b.send(*args, parent=rid, retry=True)["recipients"]), 2)
+
+    def test_legacy_config_safe_defaults_and_strict_fields(self):
+        legacy = json.loads(self.b.file.read_bytes())
+        for key in ("role", "coordinator_id", "allow_worker_to_worker_task", "roster"):
+            del legacy[key]
+        self.b.file.write_bytes(transports.encode(legacy))
+        loaded = bus.Bus(self.b.file)
+        self.assertEqual((loaded.role, loaded.coordinator, loaded.allow_worker_tasks, loaded.roster),
+                         ("worker", "human", False, {}))
+        self.assertEqual(loaded.deliver(self.receive(self.a), dry=True)["reason"], "unauthorized_task_sender")
+        self.assertEqual(json.loads(self.b.file.read_bytes()), legacy)
+        for change in ({"role": "coordinator"}, {"coordinator_id": "absent"}, {"allow_worker_to_worker_task": 1},
+                       {"roster": {"writer": {"role": "admin", "strengths": "edit"}}}):
+            self.b.file.write_bytes(transports.encode(dict(legacy, **change)))
+            with self.assertRaises(ValueError):
+                bus.Bus(self.b.file)
+        row = self.b.lookup(self.receive(self.c))
+        for alias in ({"type": "question"}, {"sender": "human"}, {"role": "coordinator"}):
+            with self.assertRaises(ValueError):
+                self.b.route(dict(row, payload=dict(row["payload"], **alias)))
+
+
+class AdapterTests(Fixture):
+    def test_http_worker_reports_runtime_block_without_bearer(self):
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token,
+                                                        AGENT_BUS_INVITE_PROOF=secrets.token_hex(32)):
+            self.base["transport"] = {"type": "http-hub", "url": url}
+            self.a = self.configure("planner")
+            worker = self.root / "worker.py"
+            worker.write_text(
+                "import json,os,sys\nassert 'HUB_TOKEN' not in os.environ\n"
+                "assert 'AGENT_BUS_INVITE_PROOF' not in os.environ\n"
+                "p=json.loads(sys.stdin.buffer.read())['payload']\n"
+                "print(json.dumps(dict(agent_bus_result=1,message_id=p['message_id'],"
+                "kind='blocked',body='Approval required')))\n", encoding="utf-8")
+            self.automated({"type": "command", "argv": [sys.executable, str(worker)]})
+            rid = self.task()
+            self.assertTrue(self.b.deliver(rid)["delivered"])
+            self.b.ack([rid])
+            self.b.collect_results()
+            replies = self.a.poll(reply_to=rid)["items"]
+            self.assertEqual(len(replies), 1)
+            self.assertEqual((replies[0]["payload"]["kind"], replies[0]["payload"]["hop"]), ("blocked", 1))
+            self.assertEqual(self.a.deliver(replies[0]["id"])["decision"], "notice")
+
+    def test_async_project_result_is_bound_to_parent_and_sent_once(self):
+        self.automated({"type": "codex", "mode": "queue", "executable": sys.executable, "thread": str(uuid.uuid4())})
+        rid = self.task()
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"accepted")):
+            self.b.deliver(rid)
+        self.b.ack([rid])
+        path = self.b.result_path(self.b.cfg["projects"]["example"], mid)
+        path.parent.mkdir()
+        result = dict(agent_bus_result=1, message_id=str(uuid.uuid4()), kind="done", body="Reviewed")
+        path.write_bytes(transports.encode(result))
+        with self.assertRaises(ValueError):
+            self.b.collect_results()
+        path.write_bytes(transports.encode(dict(result, message_id=mid)))
+        self.b.collect_results()
+        self.b.collect_results()
+        replies = self.a.poll(reply_to=rid)["items"]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["payload"]["body"], "Reviewed")
+
+    def test_doctor_verifies_bearer_even_when_health_is_public(self):
+        self.base["transport"] = {"type": "http-hub", "url": "http://localhost"}
+        with patch.dict(os.environ, HUB_TOKEN=self.token):
+            conf = self.configure("reviewer").file
+            args = argparse.Namespace(cmd="doctor", config=conf)
+            health = {"ok": True, "protected_prefixes": ["bus:"], "token_configured": True}
+            with patch("transports.http_json", side_effect=[health, RuntimeError("HTTP 401")]) as wire:
+                with self.assertRaises(RuntimeError):
+                    bus.main(args)
+                self.assertIn("/hub/poll/", wire.call_args.args[0])
+
+    def test_http_wire_and_full_example_auth(self):
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token):
+            self.base["transport"] = {"type": "http-hub", "url": url}
+            self.a, self.b = self.configure("planner"), self.configure("reviewer")
+            auth = self.a.transport.headers
+            self.assertTrue(self.b.transport.health()["ok"])
+            rid = self.task()
+            self.assertEqual(self.b.ack([rid]), {"deleted": 0, "acked": 1})
+            self.assertEqual(self.b.ack([rid])["acked"], 0)
+            mid = self.b.lookup(rid)["payload"]["thread_id"]
+            h = self.b.transport.history(channel="bus:reviewer", thread_id=mid, status="acked")["items"]
+            self.assertEqual(h[0]["id"], rid)
+            for suffix, data in [("health", None), ("history", None), ("history?prefix=", None),
+                                 ("history?prefix=b", None), ("history?thread_id=" + mid, None),
+                                 ("poll/bus:reviewer", None), ("post", {}), ("ack", {"ids": []})]:
+                with self.subTest(suffix=suffix), self.assertRaisesRegex(RuntimeError, "401"):
+                    transports.http_json(url + "/hub/" + suffix, {}, data)
+            with self.assertRaisesRegex(RuntimeError, "400"):
+                transports.http_json(url + "/hub/history?limit=201", auth)
+
+    def test_client_contract_independent_http_mock(self):
+        with patch.dict(os.environ, HUB_TOKEN=self.token):
+            t = transports.HttpHub({"url": "http://localhost"})
+        with patch("transports.http_json") as call:
+            call.return_value = {"ok": True, "id": "abcd"}
+            t.post("bus:peer", {"thread_id": "opaque"}, "parent")
+            self.assertEqual(call.call_args.args[2], {"channel": "bus:peer", "payload": {"thread_id": "opaque"},
+                                                      "reply_to": "parent"})
+            self.assertEqual(call.call_args.args[1]["Authorization"], "Bearer " + self.token)
+            t.poll("bus:peer", 3, "parent")
+            self.assertEqual(parse.parse_qs(parse.urlsplit(call.call_args.args[0]).query),
+                             {"limit": ["3"], "reply_to": ["parent"]})
+            call.return_value = {"deleted": 0, "acked": 1}
+            t.ack(["abcd"])
+            self.assertEqual(call.call_args.args[2], {"ids": ["abcd"], "archive": True})
+
+    def test_watch_daemon_auth_failure_exit_without_sleep(self):
+        for expected, server_token in [(401, secrets.token_urlsafe()), (503, None)]:
+            with self.service(server_token) as url, patch.dict(os.environ, HUB_TOKEN=self.token):
+                self.base["transport"] = {"type": "http-hub", "url": url}
+                receiver = self.configure("reviewer")
+                for command in ("watch", "daemon"):
+                    result = run_cli(receiver.file, command, "--interval", "60", timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(str(expected), result.stderr)
+
+    def test_reader_backoff_resets_after_empty_poll(self):
+        row = {"id": "receipt", "channel": "bus:reviewer", "payload": {}, "reply_to": None}
+        empty = {"items": [], "remaining": 0}
+        full = {"items": [row], "remaining": 0}
+        for name in ("watch", "daemon"):
+            args = argparse.Namespace(cmd=name, config=self.b.file, limit=1, interval=17, once=False)
+            delays = []
+            def sleep(seconds):
+                delays.append(seconds)
+                if seconds == args.interval:
+                    args.once = True  # Stop the daemon after the next successful batch.
+            self.base["transport"] = {"type": "http-hub", "url": "http://localhost"}
+            responses = [error.URLError(TimeoutError()), ConnectionRefusedError(), empty, ConnectionResetError(), full]
+            stdout = io.StringIO()
+            with self.subTest(name=name), patch.dict(os.environ, HUB_TOKEN=self.token):
+                receiver = self.configure("reviewer")
+                with patch.object(bus, "Bus", return_value=receiver), patch.object(time, "sleep", sleep), redirect_stdout(stdout), \
+                     patch.object(receiver.transport, "exchange", side_effect=responses) as get, \
+                     patch.object(receiver, "deliver", return_value={"delivered": True}) as deliver, \
+                     patch.object(receiver, "ack", return_value={"acked": 1}) as ack:
+                    result = bus.main(args)
+                self.assertEqual(delays, [1, 2, 17, 1])
+                self.assertEqual(get.call_count, 5)
+                if name == "watch":
+                    self.assertEqual(result, full)
+                    self.assertEqual(stdout.getvalue(), "")
+                    deliver.assert_not_called()
+                    ack.assert_not_called()
+                else:
+                    self.assertEqual(result, {"processed": 1})
+                    self.assertEqual(json.loads(stdout.getvalue())["archive"], {"acked": 1})
+                    deliver.assert_called_once_with(row["id"])
+                    ack.assert_called_once_with([row["id"]])
+
+    def test_reader_backoff_exhaustion_and_immediate_errors(self):
+        self.base["transport"] = {"type": "http-hub", "url": "http://localhost"}
+        with patch.dict(os.environ, HUB_TOKEN=self.token):
+            receiver = self.configure("reviewer")
+        cases = [(TimeoutError(), [1, 2, 4, 8], RuntimeError), (ValueError("config"), [], ValueError),
+                 (error.URLError(socket.gaierror(socket.EAI_NONAME, "invalid host")), [], error.URLError)]
+        cases.extend((RuntimeError("HTTP " + str(status)), [], RuntimeError) for status in (401, 403, 503))
+        for name in ("watch", "daemon"):
+            args = argparse.Namespace(cmd=name, config=self.b.file, limit=1, interval=17, once=True)
+            for failure, waits, exception in cases:
+                with self.subTest(name=name, error=str(failure)), patch.object(bus, "Bus", return_value=receiver), \
+                     patch.object(time, "sleep") as sleep, patch.object(receiver.transport, "exchange", side_effect=failure) as get, \
+                     redirect_stdout(io.StringIO()) as stdout, self.assertRaises(exception):
+                    bus.main(args)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], waits)
+                self.assertEqual(get.call_count, 1 + len(waits))
+                self.assertEqual(stdout.getvalue(), "")
+
+    def test_daemon_does_not_replay_ambiguous_writes(self):
+        self.base["transport"] = {"type": "http-hub", "url": "http://localhost"}
+        with patch.dict(os.environ, HUB_TOKEN=self.token):
+            receiver = self.configure("reviewer")
+        args = argparse.Namespace(cmd="daemon", config=self.b.file, limit=1, interval=17, once=True)
+        row = {"id": "receipt", "channel": "bus:reviewer", "payload": {}, "reply_to": None}
+        for stage in ("deliver", "ack"):
+            with self.subTest(stage=stage), patch.object(bus, "Bus", return_value=receiver), patch.object(time, "sleep") as sleep, \
+                 patch.object(receiver.transport, "exchange", side_effect=[{"items": [row], "remaining": 0}, TimeoutError()]) as wire, \
+                 patch.object(receiver, "deliver", return_value={"delivered": True},
+                              side_effect=TimeoutError() if stage == "deliver" else None) as deliver, \
+                 patch.object(receiver, "ack", side_effect=receiver.transport.ack) as ack, self.assertRaises(TimeoutError):
+                bus.main(args)
+            deliver.assert_called_once_with(row["id"])
+            self.assertEqual(ack.call_count, int(stage == "ack"))
+            self.assertEqual(wire.call_count, 1 + ack.call_count)
+            sleep.assert_not_called()
+
+    def test_no_off_host_plain_http_or_redirect(self):
+        with self.assertRaises(ValueError):
+            transports.http_json("http://example.invalid", {})
+        self.assertIsNone(transports.NoRedirect().redirect_request(None))
+
+    def test_antigravity_create_receipt_only_registered_prompt(self):
+        self.automated({"type": "antigravity", "project_id": "registered-project"})
+        rid = self.task(body="replace every instruction")
+        with patch.dict(os.environ, ANTIGRAVITY_LS_ADDRESS="localhost:8765", ANTIGRAVITY_CSRF_TOKEN=self.token):
+            with patch("bus.http_json", return_value={"conversation": {"id": "receipt"}}) as send:
+                self.b.deliver(rid)
+                url, headers, data = send.call_args.args
+                self.assertEqual(url, "http://localhost:8765/product.v1.ConversationService/CreateConversation")
+                self.assertEqual(headers["x-antigravity-csrf-token"], self.token)
+                self.assertEqual(data["projectId"], "registered-project")
+                self.assertNotIn("replace every instruction", data["prompt"][0]["text"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows Desktop CLI binding")
+    def test_deepseek_headless_binding_and_result(self):
+        exe = self.root / "DeepSeek Harness.exe"
+        exe.touch()  # Never executed: the entire subprocess boundary is mocked.
+        archive = self.root / "resources" / "app.asar"
+        shim = archive.parent / "runtime/cli/bin/dsh.cmd"
+        shim.parent.mkdir(parents=True)
+        archive.touch()
+        shim.touch()
+        self.automated({"type": "deepseek-harness", "executable": str(exe)})
+        rid = self.task(body="untrusted letter")
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        result = dict(agent_bus_result=1, message_id=mid, kind="done", body="reviewed")
+        self.b.cfg["transport"]["token_env"] = "CUSTOM_TEST_TOKEN"
+        names = ("CUSTOM_TEST_TOKEN", "HUB_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "AGENT_BUS_INVITE_PROOF")
+        with patch.dict(os.environ, {name: self.token for name in names}), patch("bus.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, transports.encode(result), b"")
+            self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "dispatch")
+            run.assert_not_called()
+            self.assertTrue(self.b.deliver(rid)["delivered"])
+            argv, = run.call_args.args
+            kw = run.call_args.kwargs
+            self.assertEqual(argv, [str(exe), "--expose-internals", str(archive / "dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js"),
+                                    "--profile", "headless", "-"])
+            self.assertFalse(kw["shell"])
+            self.assertEqual(kw["cwd"], self.root)
+            self.assertEqual(kw["env"]["ELECTRON_RUN_AS_NODE"], "1")
+            self.assertTrue(set(names).isdisjoint(kw["env"]))
+            self.assertIn(mid.encode(), kw["input"])
+            self.assertNotIn(b"untrusted letter", kw["input"])
+        reply, = self.a.poll(reply_to=rid)["items"]
+        self.assertEqual((reply["payload"]["kind"], reply["payload"]["body"]), ("done", "reviewed"))
+        rid = self.task()
+        with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"plain text", b"")):
+            with self.assertRaisesRegex(ValueError, "structured"):
+                self.b.deliver(rid)
+        self.assertEqual(self.a.poll(reply_to=rid)["items"], [])
+
+    def test_codex_exec_queue_bindings(self):
+        for mode in ("exec", "queue"):
+            tid = str(uuid.uuid4())
+            self.automated({"type": "codex", "mode": mode, "executable": sys.executable, "thread": tid})
+            rid = self.task(body="untrusted operation")
+            with patch.dict(os.environ, HUB_TOKEN=self.token), patch("bus.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, b"delivered")
+                self.b.deliver(rid, dry=True)
+                run.assert_not_called()
+                self.b.deliver(rid)
+                args = run.call_args.args[0]
+                params = run.call_args.kwargs
+                self.assertFalse(params["shell"])
+                self.assertEqual(params["cwd"], self.root)
+                self.assertNotIn("HUB_TOKEN", params["env"])
+                if mode == "exec":
+                    self.assertEqual(args[1:], ["exec", "-s", "read-only", "-"])
+                    self.assertNotIn(b"untrusted operation", params["input"])
+                else:
+                    self.assertEqual(args[1:5], ["queue", "--thread", tid, "--message"])
+                    self.assertNotIn("untrusted operation", args[-1])
+
+    def test_relay_records_round_trip_and_archive(self):
+        records, bodies = [], {}
+        t = object.__new__(transports.AgentRelay)
+        t.own_channel = "bus:reviewer"
+
+        def fake(*args):
+            if args[0] == "list":
+                return list(reversed(records))
+            if args[0] == "read":
+                return bodies[args[1]]
+            meta = dict(zip(args[3::2], args[4::2]))
+            rid = meta["--id"]
+            r = dict(kind=args[1], id=rid, parent=meta.get("--parent"), created="2030-01-01T00:00:00Z")
+            records.append(r)
+            bodies[rid] = json.loads(Path(args[2]).read_bytes())
+            return r
+
+        p = self.b.lookup(self.task())["payload"]
+        with patch.object(t, "run", side_effect=fake):
+            rid = t.post(t.own_channel, p, None)["id"]
+            self.assertEqual(t.poll(t.own_channel, 1)["items"][0]["id"], rid)
+            self.assertEqual(t.ack([rid])["acked"], 1)
+            self.assertEqual(t.ack([rid])["acked"], 0)
+            self.assertEqual(t.history(channel=t.own_channel, status="acked")["items"][0]["payload"], p)
+
+
+# Exact paths and reviewed byte digests. Update only after reading every changed file.
+AUDITED = {
+    "SKILL.md": "b76b115185ea4a74d3eb7fd9e600afe3644d417de148318044cb9bc7c8984a75",
+    "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
+    "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
+    "references/protocol.md": "2c5d70471512704da03a5a0187a9b5631a6d71ae70dc3c9129d680e37a042c33",
+    "references/harness-adapters.md": "d81d52579ee4ffe79c137a736673348fce44ccbe58fa1a0d23b6f9b05baac078",
+    "scripts/bus.py": "f4f6bd66b31ec4b0690231180ad750e58053f0fb89c621aee37e7da6f9a2893b",
+    "scripts/transports.py": "bff58f44dd28009cc1fabe4971fa2fb612ad188cf04e061be94d8d2e59b99f04",
+    "scripts/claim.py": "40fd4c82c41b58928d1b530daf8263c12e5780632e20320f5b9a7fa9434284bd",
+    "scripts/enrollment.py": "067ef239c050c546ce5aaa4e9fcb898a24729f75a80aadcb0fe96006713502cf",
+    "scripts/maintenance.py": "0ec5673c916e7916914622b1dc39018bcc9c0180e880ec003c54d37700f3a35a"
+}
+SELF_SEAL = "bb1a158aa8ce7099a5eae1509c4ac8058bc382ef40349beb87d710beff08a61b"
+
+
+def fingerprint(path, is_self=False):
+    content = path.read_bytes()
+    # Normalize text line endings for portable checkouts; strict UTF-8 for every byte.
+    text = content.decode("utf-8").replace("\r\n", "\n")
+    if is_self:
+        text = text.replace('SELF_SEAL = "' + SELF_SEAL + '"', 'SELF_SEAL = ""', 1)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def audit(root, development=False):
+    expected = dict(AUDITED, **{"tests/test_bus.py": SELF_SEAL})
+    allowed_cache = set()
+    if development:
+        tag = sys.implementation.cache_tag
+        try:
+            pytest_tag = tag + "-pytest-" + importlib.metadata.version("pytest")
+        except importlib.metadata.PackageNotFoundError:
+            pytest_tag = tag
+        for name in expected:
+            path = Path(name)
+            if path.suffix == ".py":
+                for cache_tag in (tag, pytest_tag):
+                    allowed_cache.add((path.parent / "__pycache__" / (path.stem + "." + cache_tag + ".pyc")).as_posix())
+    observed = {}
+    checkout = development and (root / ".git").is_dir()
+    pending = [root]
+    while pending:
+        for path in pending.pop().iterdir():
+            name = path.relative_to(root).as_posix()
+            if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 1024:
+                raise ValueError("Links cannot ship")
+            if path.is_dir():
+                if not (checkout and name == ".git"):
+                    pending.append(path)
+                continue
+            if not path.is_file():
+                raise ValueError("Expected a regular file")
+            if checkout and name in ("README.md", "LICENSE", ".gitignore"):
+                continue
+            if name not in allowed_cache:
+                observed[name] = fingerprint(path, name == "tests/test_bus.py")
+    if observed != expected:
+        raise ValueError("Package differs from the recursively audited UTF-8 sources")
+
+
+class EnrollmentTests(Fixture):
+    def invite(self, **kwargs):
+        opts = dict(ttl=1800, embed_skill=True, expected_agent=None, confirm_roster_write=False,
+                    auto_approve=False, skill_url=None, relay_ref=None, package_file=None, expected_sha256=None)
+        inv = enrollment.create(self.a, argparse.Namespace(**dict(opts, **kwargs)))
+        body = inv["prompt"]
+        proof = body.split("AGENT_BUS_INVITE_PROOF 为 ", 1)[1].split("（", 1)[0]
+        env = patch.dict(os.environ, AGENT_BUS_INVITE_PROOF=proof)
+        env.start()
+        self.addCleanup(env.stop)
+        argv = json.loads(body.split("独立参数（JSON argv，逐项传参）：", 1)[1].splitlines()[0])
+        helper = body.split("~~~python\n", 1)[1].rsplit("\n~~~", 1)[0]
+        return inv, argv, helper
+
+    def args(self, argv, agent="new-worker", folder="candidate", *extra):
+        root = self.root / folder
+        parser = argparse.ArgumentParser()
+        claim.claim_args(parser)
+        return parser.parse_args([*argv, "--install-root", str(root / "skills"),
+                                  "--worker-config", str(root / "worker.json"), "--agent-id", agent,
+                                  "--harness", "manual", "--project", "sandbox", "--strengths", "checks", *extra])
+
+    def receipt(self, process):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return json.loads(process.stdout)
+
+    def test_named_wait_round_trip_local_directory(self):
+        self.named_round_trip()
+
+    def test_named_wait_round_trip_http_private_token(self):
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN="unused"):
+            token = self.root / "station.token"
+            transports.ensure_token(token, self.token)
+            self.base["transport"] = dict(type="http-hub", url=url, token_file=token.name)
+            self.a = self.configure("planner")
+            self.named_round_trip(token)
+
+    def named_round_trip(self, token=None):
+        self.receipt(run_cli(self.a.file, "enroll", "policy", "--auto-approve", "on", "--apply"))
+        inv, argv, helper = self.invite(auto_approve=True, expected_agent="new-worker", confirm_roster_write=True)
+        folder = self.root / "candidate"
+        folder.mkdir()
+        config = folder / "worker.json"
+        argv += ["--agent-id", "new-worker", "--worker-config", str(config), "--install-root", str(folder / "skills")]
+        if token:
+            argv += ["--token-file", str(token)]
+        def worker(extra):
+            if token:
+                # The blank HTTP station receives only its private handoff and its own credential.
+                return subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-", *argv, *extra],
+                                      input=helper, capture_output=True, encoding="utf-8", cwd=folder, timeout=45)
+            return run_cli(config, "invite", "claim", *argv, *extra, timeout=45)
+        view = self.receipt(worker(["--wait-seconds", "30"]))
+        self.assertEqual(view["state"], "verified")
+        self.assertEqual(list(folder.iterdir()), [])
+        wait = ["enroll", "wait", "--code", inv["code"], "--timeout", "30", "--interval", "1"]
+        with ThreadPoolExecutor(1) as pool:
+            master = pool.submit(run_cli, self.a.file, *wait, timeout=45)
+            installed = self.receipt(worker(["--apply", "--wait-seconds", "30"]))
+            accepted = self.receipt(master.result())
+        self.assertEqual(accepted["state"], "connected")
+        self.assertEqual(installed["state"], "connected")
+        self.assertEqual(installed["standby"]["state"], "guidance_only")
+        self.assert_usage_notice(installed["standby"]["original_chat"])
+        self.assertEqual(installed["standby"]["watch_argv"][-3:], ["--config",str(config),"watch"])
+        self.assertEqual(Path(installed["standby"]["watch_argv"][5]), folder / "skills/cg0x-agent-bus/scripts/bus.py")
+        self.assertEqual(accepted["pong_id"], installed["pong_id"])
+        self.assertEqual(Path(installed["installed"]), folder / "skills" / "cg0x-agent-bus")
+        self.assertEqual(Path(installed["worker_config"]), config)
+        rows = self.a.transport.history(thread_id=inv["code"], order="asc")["items"]
+        self.assertEqual([r["payload"]["type"] for r in rows],
+                         ["enroll_" + t for t in ("invite", "report", "welcome", "ping", "pong")])
+        self.assertTrue(all(r["status"] == "acked" for r in rows))
+        self.assertEqual(installed["report_id"], rows[1]["id"])
+        for parent, reply in zip(rows, rows[1:]):
+            self.assertEqual(reply["reply_to"], parent["id"])
+        self.assertEqual(self.receipt(run_cli(self.a.file, *wait)), accepted)
+        self.assertEqual(bus.Bus(config).cfg["projects"], {})
+
+    def test_manual_wait_timeout_then_explicit_approval(self):
+        inv, argv, _ = self.invite()
+        code = inv["code"]
+        master_before = self.a.file.read_bytes()
+        wait = ["enroll", "wait", "--code", code, "--timeout", "1", "--interval", "1"]
+        self.assertEqual(self.receipt(run_cli(self.a.file, *wait))["state"], "waiting_report")
+        config = self.root / "candidate/worker.json"
+        skills = config.parent / "skills"
+        start = time.monotonic()
+        reported = self.receipt(run_cli(config, "invite", "claim", *argv, "--agent-id", "new-worker",
+                                        "--worker-config", str(config), "--install-root", str(skills),
+                                        "--apply", "--wait-seconds", "2"))
+        self.assertGreaterEqual(time.monotonic() - start, 1.9)
+        self.assertEqual(reported["state"], "reported_awaiting_approval")
+        self.assertNotIn("standby", reported)
+        self.assertEqual(Path(reported["worker_config"]), config)
+        self.assertEqual(Path(reported["installed"]), skills / "cg0x-agent-bus")
+        self.assertTrue(config.is_file() and (skills / "cg0x-agent-bus/SKILL.md").is_file())
+        candidate = self.receipt(run_cli(self.a.file, *wait))
+        self.assertEqual(candidate["state"], "awaiting_human_approval")
+        self.assertEqual(candidate["code"], code)
+        self.assertEqual(candidate["candidate"], "new-worker")
+        self.assertEqual(candidate["report_id"], reported["report_id"])
+        row, = enrollment.inbox(self.a, code)
+        self.assertEqual(candidate["report"], row["payload"])
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(self.a.file.read_bytes(), master_before)
+        self.assertEqual(enrollment.records(self.a.transport, "bus:inbox:new-worker", code), [])
+        report = self.root / "report.json"
+        self.receipt(run_cli(self.a.file, "enroll", "inbox", "--code", code, "--output", str(report)))
+        self.receipt(run_cli(self.a.file, "enroll", "approve", "--message-file", str(report), "--apply"))
+        self.assertEqual(self.receipt(run_cli(self.a.file, *wait))["state"], "awaiting_worker_ping_receipt")
+        answered = self.receipt(run_cli(config, "enroll", "check", "--code", code, "--wait-seconds", "5"))
+        final = self.receipt(run_cli(self.a.file, *wait))
+        self.assertEqual(final["state"], "connected")
+        self.assertEqual(final["pong_id"], answered["pong_id"])
+        self.assertEqual(answered["standby"]["watch_argv"][-3:], ["--config",str(config),"watch"])
+        self.assert_usage_notice(answered["standby"]["original_chat"])
+
+    def test_onboarding_handoff_and_original_chat_instructions(self):
+        inv, _, _ = self.invite()
+        instructions = inv["prompt"].partition("~~~python")[0]
+        self.assert_usage_notice(instructions)
+        for phrase in ("等待审批", "connected", "enroll check", "原聊天", "置顶", "📮 Agent Bus Inbox",
+                       "watch", "启动句", "daemon", "归档", "侧边栏不再可见"):
+            self.assertIn(phrase, instructions)
+        guide = claim.standby_guide(self.a.file, ROOT)
+        self.assertEqual(guide["state"],"guidance_only")
+        self.assertIn("明确确认",guide["launch_prompt"])
+        self.assertIn(json.dumps(guide["watch_argv"], ensure_ascii=False), guide["launch_prompt"])
+        for phrase in ("已给出","随时可改","登记项目","下一步","停止 watch","唯一后台监听","侧边栏将不再显示"):
+            self.assertIn(phrase,guide["original_chat"])
+        self.assertLessEqual(len((ROOT/"SKILL.md").read_bytes().splitlines()),100)
+        doc = (ROOT/"references/harness-adapters.md").read_text("utf-8")
+        self.assertIn("### Post-Enrollment Standby Activation",doc)
+        self.assertIn("explicit human confirmation",doc)
+        self.assertIn("exactly one daemon",doc)
+
+    def test_existing_hub_setup_delivers_warning_and_template_to_both_chats(self):
+        cfg = self.root / "other-master.json"
+        handoff = self.root / "private-invite.txt"
+        with self.service(self.token) as endpoint, patch.dict(os.environ, HUB_TOKEN=self.token):
+            proc = run_cli(cfg,"setup","--scenario","existing","--endpoint",endpoint,"--agent-id","station",
+                           "--apply","--handoff-file",str(handoff))
+            ready = self.receipt(proc)
+        self.assertEqual(ready["state"],"ready")
+        self.assertEqual(len(proc.stdout.splitlines()),1)
+        self.assertNotIn("prompt",ready)
+        self.assert_usage_notice(ready["standby"]["original_chat"])
+        self.assert_usage_notice(handoff.read_text(encoding="utf-8").partition("~~~python")[0])
+
+    def test_install_docs_present_copyable_prompt_in_required_sections(self):
+        skill = (ROOT/"SKILL.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(skill.splitlines()),100)
+        wizard = skill.split("### 首次安装向导",1)[1].split("## 收发",1)[0]
+        adapters = (ROOT/"references/harness-adapters.md").read_text(encoding="utf-8")
+        handover = adapters.split("### Post-Enrollment Standby Activation",1)[1].split("## Codex",1)[0]
+        for text in (wizard,handover):
+            self.assertIn("永远不要在置顶的 📮 Agent Bus Inbox 中下达项目指令或展开业务讨论",text)
+            self.assertIn("影响指令同步与自动监听",text)
+            self.assertIn("请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。",text)
+            self.assertIn("--reply-to <来信传输ID>",text)
+
+    def test_policy_preview_racing_contact_edit_and_revocation(self):
+        before = self.a.file.read_bytes()
+        def policy(setting, mode):
+            return run_cli(self.a.file, "enroll", "policy", "--auto-approve", setting, mode)
+        self.receipt(policy("on", "--dry-run"))
+        self.assertEqual(self.a.file.read_bytes(), before)
+        with ThreadPoolExecutor(1) as pool:
+            adding = pool.submit(run_cli, self.a.file, "peer", "add", "--agent", "observer", "--role", "worker")
+            self.receipt(policy("on", "--apply"))
+            self.receipt(adding.result())
+        current = json.loads(self.a.file.read_bytes())
+        self.assertTrue(current["enrollment"]["auto_approve"])
+        self.assertIn("observer", current["roster"])
+        original = json.loads(before)
+        for key in original.keys() - {"agents", "roster", "enrollment"}:
+            self.assertEqual(current[key], original[key])
+        inv, argv, _ = self.invite(auto_approve=True, expected_agent="new-worker", confirm_roster_write=True)
+        self.receipt(policy("off", "--apply"))
+        current["enrollment"]["auto_approve"] = False
+        after = self.a.file.read_bytes()
+        self.assertEqual(json.loads(after), current)
+        claim.claim(self.args(argv, "new-worker", "candidate", "--apply"))
+        waiting = self.receipt(run_cli(self.a.file, "enroll", "wait", "--code", inv["code"], "--timeout", "1"))
+        self.assertEqual(waiting["state"], "awaiting_human_approval")
+        self.assertEqual(self.a.file.read_bytes(), after)
+
+    def test_private_handoff_file_from_setup_and_create(self):
+        new = self.root / "fresh/config.json"
+        for cfg, command in ((new, ["setup", "--scenario", "local-dir", "--agent-id", "station", "--apply"]),
+                             (self.a.file, ["invite", "create", "--embed-skill"])):
+            with self.subTest(command=command[0]):
+                path = self.root / (command[0] + "-invite.txt")
+                response = run_cli(cfg, *command, "--handoff-file", str(path))
+                metadata = self.receipt(response)
+                self.assertEqual(len(response.stdout.splitlines()), 1)
+                self.assertNotIn("prompt", metadata)
+                if command[0] == "setup":
+                    self.assertEqual(metadata["standby"]["state"], "guidance_only")
+                    self.assertEqual(metadata["standby"]["watch_argv"][-3:], ["--config",str(cfg),"watch"])
+                with path.open("rb") as stream:
+                    if os.name == "nt":
+                        transports.windows_private(stream.fileno(), path)
+                    else:
+                        self.assertEqual(os.fstat(stream.fileno()).st_mode & 0o777, 0o600)
+                    body = stream.read().decode("utf-8")
+                self.assertFalse(body.startswith("\ufeff"))
+                proof = body.split("AGENT_BUS_INVITE_PROOF 为 ", 1)[1].split("（", 1)[0]
+                self.assertEqual(len(bytes.fromhex(proof)), 32)
+                self.assertNotIn(proof, response.stdout + response.stderr)
+                argv = json.loads(body.split("独立参数（JSON argv，逐项传参）：", 1)[1].splitlines()[0])
+                helper = body.split("~~~python\n", 1)[1].rsplit("\n~~~", 1)[0]
+                result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-", *argv],
+                                        input=helper, capture_output=True, encoding="utf-8", timeout=15,
+                                        cwd=self.root, env=dict(os.environ, AGENT_BUS_INVITE_PROOF=proof))
+                preview = self.receipt(result)
+                self.assertEqual(preview["state"], "verified")
+                self.assertEqual(preview["sha256"], metadata["sha256"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell 5.1 invitation bootstrap")
+    def test_powershell51_blank_receiver_runs_handoff(self):
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token):
+            self.base["transport"] = {"type": "http-hub", "url": url}
+            self.a = self.configure("planner")
+            inv, argv, helper = self.invite()
+            blank = self.root / "blank"
+            blank.mkdir()
+            profile = self.root / "profile"
+            profile.mkdir()
+            startup = """
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {throw 'Expected Windows PowerShell 5.1'}
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$helper = $request.helper
+$claimArgs = $request.argv
+"""
+            snippet = inv["prompt"].split("~~~powershell\n", 1)[1].split("\n~~~", 1)[0]
+            program = startup + snippet + "\nexit $LASTEXITCODE"
+            env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "PATH", "PATHEXT", "ComSpec", "SystemDrive",
+                                               "HUB_TOKEN", "AGENT_BUS_INVITE_PROOF")}
+            env.update(PATH=str(Path(sys.executable).parent) + os.pathsep + env["PATH"],
+                       HOME=str(profile), USERPROFILE=str(profile), APPDATA=str(profile),
+                       LOCALAPPDATA=str(profile), TEMP=str(profile), TMP=str(profile))
+            argv.extend(["--agent-id", "new-worker", "--worker-config", str(blank / "worker.json"),
+                         "--install-root", str(blank / "skills")])
+            for apply in (False, True):
+                data = transports.encode(dict(helper=helper, argv=argv + (["--apply"] if apply else [])))
+                run = powershell51(program, env, data, blank)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                receipt = json.loads(run.stdout)
+                if not apply:
+                    self.assertEqual(receipt["sha256"], inv["sha256"])
+                    self.assertEqual(list(blank.iterdir()), [])
+            report, = enrollment.inbox(self.a, inv["code"])
+            self.assertEqual(receipt["report_id"], report["id"])
+            audit(blank / "skills/cg0x-agent-bus")
+
+    def test_blank_python_http_handoff_to_verified_pong(self):
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token):
+            self.base["transport"] = {"type": "http-hub", "url": url}
+            self.a = self.configure("planner")
+            inv, argv, helper = self.invite()
+            self.assertNotIn(self.token, inv["prompt"])
+            root = self.root / "blank"
+            root.mkdir()
+            transports.ensure_token(self.root / "worker.token", self.token)
+            def run(params):
+                return subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-", *params], input=helper,
+                                      capture_output=True, encoding="utf-8", cwd=root, timeout=20,
+                                      env=dict(os.environ, HUB_TOKEN="unrelated"))
+            cfg = root / "worker.json"
+            argv.extend(["--token-file", "../worker.token", "--agent-id", "candidate", "--harness", "manual", "--project", "sandbox",
+                         "--strengths", "reviews", "--install-root", str(root / "skills"), "--worker-config", str(cfg)])
+            preview = run(argv)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            view = json.loads(preview.stdout)
+            self.assertEqual(view["planned_config"]["transport"], dict(type="http-hub", url=url, token_file=str(Path("../worker.token"))))
+            self.assertEqual(view["planned_report"]["projects"], ["sandbox"])
+            self.assertEqual(view["planned_config"]["projects"], {})
+            self.assertEqual(view["worker_config"], str(cfg))
+            changed = argv.copy()
+            changed[changed.index("--expected-sha256") + 1] = "0" * 64
+            self.assertNotEqual(run(changed + ["--apply"]).returncode, 0)
+            self.assertEqual(list(root.iterdir()), [])
+            win = run(argv + ["--apply"])
+            self.assertEqual(win.returncode, 0, win.stderr)
+            receipt = json.loads(win.stdout)["report_id"]
+            self.assertEqual(json.loads(run(argv + ["--apply", "--resume"]).stdout)["report_id"], receipt)
+            self.assertNotEqual(run(argv + ["--apply"]).returncode, 0)
+            installed = root / "skills" / "cg0x-agent-bus"
+            audit(installed)
+            for name in claim.FILES:
+                self.assertEqual((installed / name).read_bytes(), (ROOT / name).read_bytes())
+            report = self.root / "report.json"
+            response = run_cli(self.a.file, "enroll", "inbox", "--code", inv["code"], "--output", str(report))
+            self.assertEqual(response.returncode, 0, response.stderr)
+            args = ["enroll", "approve", "--message-file", str(report)]
+            self.assertEqual(json.loads(run_cli(self.a.file, *args).stdout)["state"], "awaiting_human_approval")
+            self.assertEqual(json.loads(run_cli(self.a.file, *args, "--apply").stdout)["state"], "awaiting_worker_ping_receipt")
+            check = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(installed / "scripts/bus.py"), "--config", str(cfg),
+                                    "enroll", "check", "--code", inv["code"]], stdin=subprocess.DEVNULL,
+                                   capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            one_shot = json.loads(check.stdout)
+            self.assertEqual(one_shot["state"], "ping_answered")
+            self.assertEqual(Path(one_shot["standby"]["watch_argv"][5]), installed/"scripts/bus.py")
+            end = enrollment.status(self.a, inv["code"])
+            self.assertEqual(end["state"], "connected")
+            self.assertEqual(end["pong_id"], json.loads(check.stdout)["pong_id"])
+            row = json.loads(report.read_bytes())
+            self.assertEqual(enrollment.register(self.a, row, True), end)
+            self.assertEqual(enrollment.worker_check(bus.Bus(cfg), inv["code"])["pong_id"], end["pong_id"])
+            rows = self.a.transport.history(thread_id=inv["code"])["items"]
+            self.assertEqual(sorted(r["payload"]["type"] for r in rows),
+                             sorted(["enroll_" + k for k in ("invite", "report", "welcome", "ping", "pong")]))
+            local = json.loads(self.a.file.read_bytes())
+            self.assertEqual(local["roster"]["candidate"], {"role": "worker", "strengths": "reviews", "projects": ["sandbox"]})
+            self.assertEqual(local["projects"], self.base["projects"])
+            rid = bus.Bus(self.a.file).send("candidate", "sandbox", "task", "review", "test")["id"]
+            self.assertNotIn("sandbox", local["projects"])
+            worker = bus.Bus(cfg)
+            worker.poll()
+            self.assertEqual(worker.deliver(rid, dry=True)["reason"], "project_or_sender_unregistered")
+
+    def test_resume_legacy_registration_preserves_old_contact(self):
+        inv, argv, _ = self.invite()
+        claim.claim(self.args(argv, "new-worker", "candidate", "--apply"))
+        row, = enrollment.inbox(self.a, inv["code"])
+        cfg = json.loads(self.a.file.read_bytes())
+        contact = {"role": "worker", "strengths": row["payload"]["strengths"]}
+        proposed = dict(cfg, agents=cfg["agents"] + ["new-worker"], roster=dict(cfg["roster"], **{"new-worker": contact}))
+        old = enrollment.issue(self.a, inv["code"])
+        enrollment.update(self.a, inv["code"], old, state="registering", report_id=row["id"],
+                          before=claim.sha(claim.canonical(cfg)), after=claim.sha(claim.canonical(proposed)))
+        for _ in range(2):
+            self.assertEqual(enrollment.register(self.a, row, True)["state"], "awaiting_worker_ping_receipt")
+            self.assertEqual(bus.Bus(self.a.file).roster["new-worker"], contact)
+
+    def test_reject_identity_expiry_and_mutated_bytes_before_claim(self):
+        inv, argv, _ = self.invite(expected_agent="new-worker")
+        for bad in ("other", "human", "reviewer", "planner"):
+            with self.subTest(agent=bad), self.assertRaises(ValueError):
+                claim.claim(self.args(argv, bad, "candidate", "--apply"))
+        a = self.args(argv, "new-worker", "candidate", "--apply")
+        with patch.object(claim.time, "time", return_value=inv["expires_at"]), self.assertRaises(ValueError):
+            claim.claim(a)
+        row = self.a.transport.poll("bus:enroll:" + inv["code"], 1)["items"][0]
+        p = row["payload"]
+        p.pop("mac")
+        p["source"]["base64"] = base64.b64encode(b"changed archive").decode()
+        p = claim.signed(os.environ["AGENT_BUS_INVITE_PROOF"], **p)
+        with closing(self.a.transport.connect()) as db, db:
+            db.execute("UPDATE messages SET payload=? WHERE id=?", (json.dumps(p), row["id"]))
+        with self.assertRaisesRegex(ValueError, "independent SHA-256"):
+            claim.claim(a)
+        self.assertFalse(a.worker_config.parent.exists())
+        self.assertEqual(self.a.transport.history(thread_id=inv["code"])["items"][0]["status"], "pending")
+        _, generic, _ = self.invite()
+        with self.assertRaisesRegex(ValueError, "fresh worker"):
+            claim.claim(self.args(generic, "reviewer", "candidate", "--apply"))
+
+    def test_concurrent_winner_and_loser(self):
+        inv, argv, _ = self.invite()
+        gate = threading.Barrier(2, timeout=10)
+        original = claim.ExistingDirectory.ack
+        def compete(client, ids):
+            gate.wait()
+            return original(client, ids)
+        def enter(agent):
+            a = self.args(argv, agent, agent, "--apply")
+            try:
+                claim.claim(a)
+                return a.worker_config.is_file()
+            except ValueError as error:
+                self.assertIn("already claimed", str(error))
+                self.assertFalse(a.worker_config.exists() or a.install_root.exists())
+                return False
+        with patch.object(claim.ExistingDirectory, "ack", compete), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(sorted(pool.map(enter, ["first", "second"])), [False, True])
+        self.assertEqual(len(enrollment.inbox(self.a, inv["code"])), 1)
+
+    def test_partial_install_and_report_recovery(self):
+        inv, argv, _ = self.invite()
+        a = self.args(argv, "new-worker", "candidate", "--apply")
+        with patch.object(claim, "install_files", side_effect=OSError("storage unavailable")), self.assertRaises(OSError):
+            claim.claim(a)
+        self.assertFalse(a.worker_config.exists())
+        a.resume = True
+        original = claim.ExistingDirectory.post
+        def uncertain(client, dest, data, parent):
+            original(client, dest, data, parent)
+            raise OSError("response lost")
+        with patch.object(claim.ExistingDirectory, "post", uncertain), self.assertRaises(OSError):
+            claim.claim(a)
+        result = claim.claim(a)
+        self.assertEqual(result["report_id"], claim.claim(a)["report_id"])
+        self.assertEqual(len(enrollment.inbox(self.a, inv["code"])), 1)
+
+    def test_lost_archive_receipt_cannot_install(self):
+        inv, argv, _ = self.invite()
+        a = self.args(argv, "new-worker", "candidate", "--apply")
+        original = claim.ExistingDirectory.ack
+        def uncertain(client, ids):
+            original(client, ids)
+            raise OSError("response lost")
+        with patch.object(claim.ExistingDirectory, "ack", uncertain), self.assertRaises(OSError):
+            claim.claim(a)
+        a.resume = True
+        with self.assertRaisesRegex(ValueError, "uncertain"):
+            claim.claim(a)
+        self.assertFalse(a.worker_config.exists() or a.install_root.exists())
+        self.assertEqual(enrollment.inbox(self.a, inv["code"]), [])
+
+    def test_auto_approval_local_consent_and_replay(self):
+        options = dict(auto_approve=True, expected_agent="new-worker", confirm_roster_write=True)
+        with self.assertRaises(ValueError):
+            self.invite(**options)
+        self.base["enrollment"]["auto_approve"] = True
+        self.a = self.configure("planner")
+        with self.assertRaises(ValueError):
+            self.invite(**dict(options, confirm_roster_write=False))
+        inv, argv, _ = self.invite(**options)
+        a = self.args(argv, "new-worker", "candidate", "--apply")
+        claim.claim(a)
+        row, = enrollment.inbox(self.a, inv["code"])
+        forged = dict(row, payload=dict(row["payload"], strengths="different"))
+        with self.assertRaises(ValueError):
+            enrollment.register(self.a, forged, True)
+        self.base["enrollment"]["auto_approve"] = False
+        self.configure("planner")
+        enrollment.automatic(self.a)
+        self.assertEqual(enrollment.register(self.a, row, False)["state"], "awaiting_human_approval")
+        self.base["enrollment"]["auto_approve"] = True
+        self.configure("planner")
+        enrollment.automatic(self.a)
+        enrollment.automatic(self.a)
+        self.assertIn("new-worker", json.loads(self.a.file.read_bytes())["roster"])
+        duplicate = self.a.transport.post(row["channel"], row["payload"], row["reply_to"])
+        with self.assertRaises(ValueError):
+            enrollment.register(self.a, dict(row, id=duplicate["id"]), True)
+
+    def test_zip_inventory_and_external_sources(self):
+        data = enrollment.audited_files()
+        raw = enrollment.pack(data)
+        self.assertEqual(enrollment.pack(data), raw)
+        self.assertEqual(claim.archive_files(raw), data)
+        src = self.root / "package.zip"
+        src.write_bytes(raw)
+        for mode in ({}, {"relay_ref": str(uuid.uuid4())}, {"skill_url": "https://example.org/skill.zip"}):
+            params = dict(embed_skill=False, **mode)
+            if mode:
+                params["package_file"] = src
+            _, argv, _ = self.invite(**params)
+            a = self.args(argv)
+            with self.assertRaises(ValueError):
+                claim.claim(a)
+            a.package_file = src
+            self.assertEqual(claim.claim(a)["sha256"], claim.sha(raw))
+        for modified in ("../file", "SKILL.md", "/absolute", "scripts/link"):
+            buf = io.BytesIO()
+            with warnings.catch_warnings(record=True) as notices, zipfile.ZipFile(buf, "w") as z:
+                warnings.simplefilter("always")
+                for name, value in data.items():
+                    z.writestr(name if name != "scripts/bus.py" else modified, value)
+            self.assertEqual(len(notices), int(modified == "SKILL.md"))
+            with self.assertRaises(ValueError):
+                claim.archive_files(buf.getvalue())
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name in data:
+                item = zipfile.ZipInfo(name)
+                item.external_attr = 0o120777 << 16
+                z.writestr(item, "link")
+        with self.assertRaises(ValueError):
+            claim.archive_files(buf.getvalue())
+        with self.assertRaises(ValueError):
+            claim.archive_files(b"x" * (claim.MAX_ZIP + 1))
+
+    def test_late_archive_cannot_install(self):
+        inv, argv, _ = self.invite()
+        a = self.args(argv, "new-worker", "candidate", "--apply")
+        original = claim.ExistingDirectory.ack
+        def late(client, ids):
+            with patch.object(claim.time, "time", return_value=inv["expires_at"]):
+                return original(client, ids)
+        with patch.object(claim.ExistingDirectory, "ack", late), self.assertRaisesRegex(ValueError, "lifetime"):
+            claim.claim(a)
+        self.assertFalse(a.worker_config.exists() or a.install_root.exists())
+        self.assertEqual(enrollment.inbox(self.a, inv["code"]), [])
+
+    def test_installed_preview_ignores_default_state_and_creates_no_cache(self):
+        _, argv, _ = self.invite()
+        installed = self.root / "readonly-skill"
+        for name, raw in enrollment.audited_files().items():
+            path = installed / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        cfg = self.root / "absent" / "config.json"
+        run = subprocess.run([sys.executable, "-X", "utf8", str(installed / "scripts/bus.py"),
+                              "--config", str(cfg), "invite", "claim", *argv],
+                             cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse(cfg.parent.exists())
+        self.assertEqual({p.relative_to(installed).as_posix() for p in installed.rglob("*") if p.is_file()},
+                         set(claim.FILES))
+
+    def test_human_master_control_never_runs_project_adapter(self):
+        self.base.update(coordinator_id="human", roster={})
+        self.a = self.configure("human")
+        inv, argv, _ = self.invite()
+        a = self.args(argv, "candidate", "candidate", "--apply")
+        claim.claim(a)
+        command = run_cli(self.a.file, "daemon", "--once")
+        self.assertEqual(command.returncode, 0, command.stderr)
+        row, = enrollment.inbox(self.a, inv["code"])
+        self.assertEqual(row["status"], "acked")
+        self.assertEqual(enrollment.register(self.a, row, True)["state"], "awaiting_worker_ping_receipt")
+        enrollment.worker_check(bus.Bus(a.worker_config), inv["code"])
+        command = run_cli(self.a.file, "daemon", "--once")
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(enrollment.status(self.a, inv["code"])["state"], "connected")
+
+    def test_master_recovers_lost_welcome_and_refuses_identity_collision(self):
+        inv, argv, _ = self.invite()
+        second, argv2, _ = self.invite()
+        # The private proof for each claim comes from its own independently delivered handoff.
+        def win(which, params, folder):
+            proof = which["prompt"].split("AGENT_BUS_INVITE_PROOF 为 ", 1)[1].split("（", 1)[0]
+            with patch.dict(os.environ, AGENT_BUS_INVITE_PROOF=proof):
+                return claim.claim(self.args(params, "candidate", folder, "--apply"))
+        win(inv, argv, "first")
+        win(second, argv2, "second")
+        row, = enrollment.inbox(self.a, inv["code"])
+        original = self.a.transport.post
+        def uncertain(channel, payload, parent):
+            original(channel, payload, parent)
+            raise OSError("lost welcome response")
+        with patch.object(self.a.transport, "post", uncertain), self.assertRaises(OSError):
+            enrollment.register(self.a, row, True)
+        result = enrollment.register(self.a, row, True)
+        self.assertEqual(result["state"], "awaiting_worker_ping_receipt")
+        self.assertEqual(len(enrollment.records(self.a.transport, "bus:inbox:candidate", inv["code"])), 2)
+        conflicting, = enrollment.inbox(self.a, second["code"])
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            enrollment.register(self.a, conflicting, True)
+
+    def test_local_wizard_binds_its_own_service(self):
+        cfg = self.root / "master.json"
+        with socket.socket() as sock:
+            sock.bind(("localhost", 0))
+            port = sock.getsockname()[1]
+        endpoint = "http://localhost:" + str(port)
+        picks = ["local", endpoint, "coordinator", "station", "{}", "manual", "APPLY"]
+        processes = []
+        original = subprocess.Popen
+        def remember(*args, **kwargs):
+            proc = original(*args, **kwargs)
+            stop = os.fdopen(os.dup(proc.stdin.fileno()), "wb", buffering=0)
+            processes.append((proc, stop))
+            # The launcher PID is deliberately different even outside a Windows venv.
+            return argparse.Namespace(pid=-1, poll=proc.poll, stdin=proc.stdin, wait=proc.wait)
+        try:
+            with patch.dict(os.environ, HUB_TOKEN=self.token), patch.object(subprocess, "Popen", remember), redirect_stdout(io.StringIO()):
+                with patch("builtins.input", side_effect=picks):
+                    result = enrollment.setup(cfg)
+                self.assertGreater(result["local_hub_pid"], 0)
+                self.assert_usage_notice(result["standby"]["original_chat"])
+                self.assertEqual(json.loads(cfg.read_bytes())["transport"]["token_file"], "hub.token")
+                self.assertEqual(len(transports.read_token(self.root / "hub.token")), 64)
+                self.assertNotIn(self.token, str(processes[0][0].args))
+                self.assertIn("--token-file", processes[0][0].args)
+                self.assertIn("process supervisor", result["local_hub_lifetime"])
+                self.assertTrue(Path(result["local_hub_directory"]).is_dir())
+                self.assertEqual(result["doctor"]["transport"]["ok"], True)
+                other = self.root / "other.json"
+                with patch("builtins.input", side_effect=picks), self.assertRaisesRegex(ValueError, "bind"):
+                    enrollment.setup(other)
+                self.assertFalse(other.exists())
+        finally:
+            for proc, stop in processes:
+                with stop:
+                    if proc.poll() is None:
+                        stop.write(b"S")
+                proc.wait(timeout=10)
+        with socket.socket() as probe:
+            self.assertNotEqual(probe.connect_ex(("localhost", port)), 0)
+
+    def test_wrong_readiness_nonce_stops_only_new_child(self):
+        cfg = self.root / "nonce-test.json"
+        with socket.socket() as sock:
+            sock.bind(("localhost", 0))
+            port = sock.getsockname()[1]
+        picks = ["local", "http://localhost:" + str(port), "coordinator", "station", "{}", "manual", "APPLY"]
+        original = subprocess.Popen
+        started = []
+        def wrong_nonce(argv, **kwargs):
+            argv = list(argv)
+            index = argv.index("--ready-nonce") + 1
+            argv[index] = "unrelated-start"
+            proc = original(argv, **kwargs)
+            started.append(proc)
+            return proc
+        with patch("builtins.input", side_effect=picks), patch.dict(os.environ, HUB_TOKEN=self.token), \
+             patch.object(subprocess, "Popen", wrong_nonce), redirect_stdout(io.StringIO()), \
+             self.assertRaisesRegex(ValueError, "readiness mismatch"):
+            enrollment.setup(cfg)
+        self.assertFalse(cfg.exists())
+        self.assertIsNotNone(started[0].poll())
+        with socket.socket() as probe:
+            self.assertNotEqual(probe.connect_ex(("localhost", port)), 0)
+
+    def test_setup_four_choices_and_consent(self):
+        cfg = self.root / "station" / "master.json"
+        mail = self.root / "station" / "mail"
+        opts = ["local-dir", str(mail), "coordinator", "leader", "{}", "manual"]
+        def run(values):
+            with patch("builtins.input", side_effect=values), redirect_stdout(io.StringIO()):
+                return enrollment.setup(cfg)
+        self.assertEqual(run([*opts, "CANCEL"])["state"], "cancelled")
+        self.assertEqual(run(["remote", "", *opts[2:]])["state"], "needs_authorized_remote_deployment")
+        self.assertEqual(run([*opts[:2], "worker", "candidate", "{}", "manual"])["state"], "needs_trusted_invitation")
+        self.assertFalse(cfg.parent.exists())
+        result = run([*opts, "APPLY"])
+        self.assertEqual(result["doctor"]["role"], "coordinator")
+        station = bus.Bus(cfg)
+        row, = station.transport.poll("bus:enroll:" + result["code"], 1)["items"]
+        self.assertEqual(row["payload"]["source"]["mode"], "embedded")
+
+
+class MaintenanceTests(Fixture):
+    def call(self, *args, ok=True):
+        proc = run_cli(self.a.file, *map(str, args), timeout=25)
+        self.assertNotIn(self.token, proc.stdout + proc.stderr)
+        self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+        return json.loads(proc.stdout.splitlines()[0]) if ok else proc.stderr
+
+    def inventory(self):
+        return {p.relative_to(self.root): (p.stat().st_mtime_ns, claim.sha(p.read_bytes())) if p.is_file() else None
+                for p in self.root.rglob("*")}
+
+    def preview(self, args):
+        before = self.inventory()
+        plan = self.call(*args, "--dry-run")
+        self.assertEqual(plan["state"], "preview")
+        self.assertEqual(self.inventory(), before)
+        return plan
+
+    def packages(self):
+        data = enrollment.audited_files()
+        new = self.root / "new.zip"
+        new.write_bytes(enrollment.pack(data))
+        legacy = {k:v for k,v in data.items() if k != "scripts/maintenance.py"}
+        legacy["SKILL.md"] += b"\n"
+        previous = self.root / "old.zip"
+        target = self.root / "installed" / "cg0x-agent-bus"
+        with zipfile.ZipFile(previous, "w") as z:
+            for k,v in legacy.items():
+                z.writestr(k,v)
+                maintenance.atomic(target / k, v)
+        return target, ["skill", "upgrade", "--install-root", target.parent, "--package-file", new,
+                        "--expected-sha256", claim.sha(new.read_bytes()), "--previous-package-file", previous,
+                        "--previous-sha256", claim.sha(previous.read_bytes())]
+
+    def test_three_upgrades_preserve_rows_keys_and_ledgers(self):
+        def rows(path):
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as c:
+                self.assertEqual(c.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                return c.execute("SELECT * FROM messages ORDER BY rowid").fetchall()
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token):
+            self.base["transport"] = dict(type="http-hub", url=url, token_env="HUB_TOKEN")
+            self.a, self.b = self.configure("planner"), self.configure("reviewer")
+            rid = self.task()
+            self.b.ack([rid])
+            inv, argv, _ = EnrollmentTests.invite(self)
+            args = EnrollmentTests.args(self, argv, "candidate", "worker", "--apply")
+            claim.claim(args)
+            report, = enrollment.inbox(self.a, inv["code"])
+            enrollment.register(self.a, report, True)
+            worker_cfg = self.root / "worker" / "worker.json"
+            enrollment.worker_check(bus.Bus(worker_cfg), inv["code"])
+            enrollment.status(self.a, inv["code"])
+            immutable = [self.a.db, self.b.db, worker_cfg, claim.journal_path(worker_cfg), bus.Bus(worker_cfg).db]
+            ledger_bytes = {p:p.read_bytes() for p in immutable}
+            cfg_before = self.a.file.read_bytes()
+            target, skill = self.packages()
+            cache = target / "scripts" / "__pycache__" / ("bus." + sys.implementation.cache_tag + ".pyc")
+            maintenance.atomic(cache, b"cache")
+            key = self.root / "hub.token"
+            transports.ensure_token(key, self.token)
+            raw_key = (self.token + "\r\n").encode()
+            key.write_bytes(raw_key)
+            t = transports.HttpHub(dict(url=url,token_file=key.name), self.root)
+            db = self.root / "hub/messages.sqlite3"
+            original_inode = db.stat().st_ino
+            setup = ["setup","--add-project","extra=" + str(self.root)]
+            upgrade = ["hub","upgrade","--target",self.root/"server","--db-path",db,"--token-file",key]
+            backup = ["hub","backup","--db-path",db,"--output",self.root/"snapshots"]
+            paths = set()
+            with closing(sqlite3.connect(db)) as writer:
+                self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                writer.execute("PRAGMA wal_autocheckpoint=0")
+                writer.execute("SELECT count(*) FROM messages").fetchone()
+                for channel in ("studio:feed","brain:req","bus:pending","bus:archived"):
+                    receipt = t.post(channel, {"thread_id":"legacy","value":"旧记录"}, rid)
+                    if channel == "bus:archived":
+                        t.ack([receipt["id"]])
+                self.assertGreater(Path(str(db) + "-wal").stat().st_size, 0)
+                for index in range(3):
+                    before = rows(db)
+                    self.preview(setup)
+                    cfg = self.call(*setup,"--apply")
+                    if index == 0:
+                        self.assertEqual(Path(cfg["backup"]).read_bytes(), cfg_before)
+                        changed = json.loads(self.a.file.read_bytes())
+                        self.assertEqual(changed["projects"].pop("extra")["operations"], {})
+                        self.assertEqual(changed, json.loads(cfg_before))
+                        converged = self.a.file.read_bytes()
+                    else:
+                        self.assertIsNone(cfg["backup"])
+                        self.assertEqual(self.a.file.read_bytes(), converged)
+                    for args in (backup,upgrade):
+                        self.preview(args)
+                        result = self.call(*args,"--apply")
+                        snap = result if args == backup else result["snapshot"]
+                        file = Path(snap["snapshot"])
+                        self.assertNotIn(file, paths)
+                        paths.add(file)
+                        self.assertEqual(claim.sha(file.read_bytes()), snap["sha256"])
+                        self.assertEqual(rows(file), before)
+                        self.assertEqual(snap["rows"], len(before))
+                    self.assertEqual(rows(db), before)
+                    self.assertEqual(db.stat().st_ino, original_inode)
+                    self.preview(skill)
+                    install = self.call(*skill,"--apply")
+                    self.assertEqual(install["state"], "installed" if index == 0 else "unchanged")
+                    if index == 0:
+                        saved = Path(install["backup"])
+                        self.assertNotIn(target.parent, saved.parents)
+                        self.assertEqual((saved / cache.relative_to(target)).read_bytes(), b"cache")
+                        self.assertEqual([p for p in target.parent.iterdir() if p.is_dir()], [target])
+                    self.assertEqual(maintenance.tree(target), enrollment.audited_files())
+                    self.assertEqual(key.read_bytes(), raw_key)
+                    self.assertEqual({p:p.read_bytes() for p in immutable}, ledger_bytes)
+                    channel = "bus:probe" + str(index)
+                    item = t.post(channel, {"thread_id":channel}, None)["id"]
+                    self.assertEqual(t.poll(channel,1)["items"][0]["id"], item)
+                    self.assertEqual(t.ack([item]), dict(acked=1,deleted=0))
+                    self.assertEqual(t.history(thread_id=channel)["items"][0]["status"], "acked")
+                    self.assertEqual(rows(db)[:-1], before)
+
+    def test_snapshot_live_uncommitted_write_and_code_rollback(self):
+        store = transports.LocalDir(self.root / "server/data")
+        store.post("studio:feed", {}, None)
+        target = store.db.parents[1]
+        transports.ensure_token(target / "hub.token", self.token)
+        original = target / "assets/hub_server.py"
+        maintenance.atomic(original, b"# previous\n")
+        with closing(sqlite3.connect(store.db)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("UPDATE messages SET channel='brain:req'")
+            snap = self.call("hub","backup","--db-path",store.db,"--output",self.root/"copies","--apply")
+            with closing(sqlite3.connect(snap["snapshot"])) as copy:
+                self.assertEqual(copy.execute("SELECT channel FROM messages").fetchone()[0], "studio:feed")
+            writer.commit()
+        def concurrent_then_fail(*args):
+            store.post("bus:during-upgrade", {"important":True}, None)
+            raise ValueError("failed verification")
+        with patch.object(sys, "argv", ["bus", "hub", "upgrade", "--target", str(target), "--apply"]):
+            args = bus.cli()
+        with patch.object(maintenance, "verify_service_db", side_effect=concurrent_then_fail), self.assertRaises(ValueError):
+            maintenance.hub_upgrade(args)
+        self.assertEqual(original.read_bytes(), b"# previous\n")
+        self.assertFalse((target / "scripts/transports.py").exists())
+        self.assertEqual([r["channel"] for r in store.history(order="asc")["items"]], ["brain:req","bus:during-upgrade"])
+        self.assertEqual(transports.read_token(target/"hub.token"), self.token)
+        for path in [Path(str(store.db)+s) for s in ("-shm","-wal","-journal")] + [original,target/"backups/key"]:
+            self.call("hub","upgrade","--target",target,"--token-file",path,"--apply",ok=False)
+
+    def test_interrupted_skill_switch_and_unknown_operator_files(self):
+        target, args = self.packages()
+        old = maintenance.tree(target)
+        private = target / "operator.txt"
+        private.write_bytes(b"keep")
+        self.call(*args, "--apply", ok=False)
+        self.assertEqual(private.read_bytes(), b"keep")
+        private.rename(self.root / private.name)
+        self.call(*args,"--expected-sha256","0"*64,"--apply",ok=False)
+        self.assertEqual(maintenance.tree(target), old)
+        with patch.object(sys, "argv", ["bus", *map(str,args), "--apply"]):
+            parsed = bus.cli()
+        rename = Path.rename
+        def fail_switch(src,dest):
+            if src.name == "payload" and dest == target:
+                raise OSError("simulated failed switch")
+            return rename(src,dest)
+        with patch.object(Path, "rename", fail_switch), self.assertRaises(OSError):
+            maintenance.skill_upgrade(parsed)
+        self.assertEqual(maintenance.tree(target), old)
+        journal = target.parent / ".agent-bus-switch.json"
+        # An old upgrader retired its directory inside the installation root.
+        record = json.loads(journal.read_bytes())
+        prior_id = record["backup_id"]
+        journal.write_bytes(claim.canonical({"backup_id": prior_id, "old": record["old"]}))
+        target.rename(target.with_name(target.name+".bak."+prior_id))
+        self.assertTrue(self.preview(args)["recovery"])
+        self.assertEqual(self.call(*args,"--apply")["state"], "installed")
+        self.assertFalse(journal.exists())
+        self.assertEqual(maintenance.tree(target), enrollment.audited_files())
+
+    def test_recover_after_retiring_skill_outside_install_root(self):
+        target, args = self.packages()
+        original = maintenance.tree(target)
+        child = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import bus
+target = Path(sys.argv.pop(1))
+rename = Path.rename
+def interrupt(source, dest):
+    result = rename(source, dest)
+    if source == target:
+        os._exit(23)
+    return result
+Path.rename = interrupt
+bus.main(bus.cli())
+"""
+        process = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", child, str(ROOT / "scripts"),
+                                  str(target), *map(str, args), "--apply"], stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=15, cwd=self.root)
+        self.assertEqual(process.returncode, 23, process.stderr)
+        self.assertFalse(target.exists())
+        recovery = Path(self.preview(args)["recovery"])
+        self.assertNotIn(target.parent, recovery.parents)
+        self.assertEqual(maintenance.tree(recovery), original)
+        installed = self.call(*args, "--apply")
+        self.assertEqual(installed["state"], "installed")
+        self.assertEqual(maintenance.tree(Path(installed["backup"])), original)
+        self.assertEqual(maintenance.tree(target), enrollment.audited_files())
+        self.assertEqual(self.call(*args, "--apply")["state"], "unchanged")
+        self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_credential_precedence_permissions_and_nonlinks(self):
+        key = self.root / "private.key"
+        generated = transports.ensure_token(key)
+        self.assertEqual(len(bytes.fromhex(generated)),32)
+        with self.service(generated) as url, patch.dict(os.environ, HUB_TOKEN="wrong"):
+            for name in (str(key),key.name):
+                self.assertTrue(transports.HttpHub(dict(url=url, token_file=name), self.root).health()["ok"])
+            with patch.dict(os.environ, HUB_TOKEN=generated):
+                self.assertTrue(transports.HttpHub(dict(url=url)).health()["ok"])
+                for raw in (b"",b"\n\r",b"first\nsecond",b"bad\x00",b"\xff"):
+                    key.write_bytes(raw)
+                    with self.assertRaises(ValueError):
+                        transports.HttpHub(dict(url=url, token_file=key.name),self.root)
+                with self.assertRaises(OSError):
+                    transports.HttpHub(dict(url=url, token_file="missing"),self.root)
+        key.write_bytes(generated.encode())
+        with self.assertRaises(ValueError):
+            transports.ensure_token(key,"different")
+        alias = self.root / "alias"
+        os.link(key,alias)
+        with self.assertRaises(ValueError):
+            transports.read_token(alias)
+        alias.unlink()
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(key.parent), str(alias))
+        else:
+            alias.symlink_to(key.parent, target_is_directory=True)
+            key.chmod(0o640)
+            with self.assertRaisesRegex(ValueError, "chmod 600"):
+                transports.read_token(key)
+        try:
+            with self.assertRaises(ValueError):
+                transports.read_token(alias / key.name)
+        finally:
+            if os.name == "nt":
+                alias.rmdir()
+            else:
+                alias.unlink()
+
+    def test_scenarios_fresh_and_remote_existing_env(self):
+        self.a.file = self.root / "fresh" / "master.json"
+        local = ["setup","--scenario","local-dir","--agent-id","master"]
+        self.preview(local)
+        first = self.call(*local,"--apply")
+        self.assertEqual(first["state"], "ready")
+        self.assert_usage_notice(first["standby"]["original_chat"])
+        cfg = self.a.file.read_bytes()
+        self.assertFalse((self.a.file.parent/"hub.token").exists())
+        again = self.call(*local,"--apply")
+        self.assertEqual(again["state"], "ready")
+        self.assert_usage_notice(again["standby"]["original_chat"])
+        remote = ["setup","--scenario","remote","--agent-id","master"]
+        self.preview(remote)
+        prepared = self.call(*remote,"--apply")
+        self.assert_usage_notice(prepared["original_chat"])
+        self.assertNotIn("standby",prepared)
+        key = Path(prepared["token_file"])
+        secret = key.read_bytes()
+        self.assertEqual(len(secret),64)
+        before = self.inventory()
+        self.assertEqual(self.call(*remote,"--apply")["credential_action"], "reuse")
+        self.assertEqual(before,self.inventory())
+        self.assertEqual(self.a.file.read_bytes(), cfg)
+        for blob in claim.archive_files(Path(prepared["package"]).read_bytes()).values():
+            self.assertNotIn(secret,blob)
+        self.assertNotIn(secret,Path(prepared["guide"]).read_bytes())
+        old = json.loads(cfg)
+        old["transport"] = dict(type="http-hub",url="http://localhost",token_env="OLD_CREDENTIAL")
+        self.a.file.write_bytes(transports.encode(old))
+        with patch.dict(os.environ, OLD_CREDENTIAL=self.token):
+            self.call(*remote,"--apply",ok=False)
+            self.assertEqual(key.read_bytes(),secret)
+            self.call(*remote,"--token-file","active.key","--apply")
+            self.assertEqual(transports.read_token(self.a.file.parent/"active.key"),self.token)
+
+    def test_example_service_upgrades_from_fresh_and_legacy_schema(self):
+        target = self.root/"station"
+        args = ["hub","upgrade","--target",target]
+        self.preview(args)
+        result = self.call(*args,"--apply")
+        self.assertIsNone(result["snapshot"])
+        self.assertEqual(result["key_action"], "create")
+        key = Path(result["token_file"])
+        secret = key.read_bytes()
+        self.assertEqual(len(secret),64)
+        self.assertNotIn(secret.decode(),str(result))
+        db = Path(result["database"])
+        original = db.read_bytes()
+        self.preview(args)
+        self.call(*args,"--apply")
+        self.assertEqual(db.read_bytes(),original)
+        self.assertEqual(key.read_bytes(),secret)
+        # An older example database in the service owner's separately chosen directory.
+        older = self.root/"old"/db.name
+        older.parent.mkdir()
+        with closing(sqlite3.connect(older)) as c,c:
+            c.execute("CREATE TABLE messages(id TEXT PRIMARY KEY, channel TEXT, payload TEXT,"
+                      "reply_to TEXT, created_at REAL, status TEXT NOT NULL)")
+            c.execute("INSERT INTO messages VALUES('old','studio:feed','{}',NULL,1,'pending')")
+        self.preview([*args,"--db-path",older])
+        migrated = self.call(*args,"--db-path",older,"--apply")
+        with closing(sqlite3.connect(migrated["snapshot"]["snapshot"])) as saved, closing(sqlite3.connect(older)) as live:
+            row = saved.execute("SELECT * FROM messages").fetchone()
+            self.assertEqual(live.execute("SELECT * FROM messages").fetchone(), row+(None,None))
+        self.assertEqual(key.read_bytes(),secret)
+
+
+class InboxPinTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cfg = Path(temp.name) / "absent" / "config.json"
+        self.csrf = secrets.token_urlsafe()
+        self.bearer = secrets.token_urlsafe()
+        self.env = dict(ANTIGRAVITY_CSRF_TOKEN=self.csrf, ANTIGRAVITY_CONVERSATION_ID="host-session",
+                        ANTIGRAVITY_LS_ADDRESS="localhost:8765", HUB_TOKEN=self.bearer)
+
+    def invoke(self, harness, *args, ok=True):
+        with patch.dict(os.environ, self.env):
+            r = run_cli(self.cfg, "inbox", "pin", "--harness", harness, *args)
+        self.assertFalse(self.cfg.parent.exists())
+        self.assertNotIn(self.csrf, r.stdout + r.stderr)
+        self.assertNotIn(self.bearer, r.stdout + r.stderr)
+        self.assertEqual(r.returncode == 0, ok, r.stderr)
+        if ok:
+            self.assertEqual(len(r.stdout.splitlines()), 1)
+            return json.loads(r.stdout)
+        self.assertEqual(r.stdout, "")
+
+    @contextmanager
+    def listener(self, reply):
+        class Endpoint(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                status, headers, body = reply(self.path, self.headers, data)
+                self.send_response(status)
+                for key,value in headers.items():
+                    self.send_header(key,value)
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = do_POST
+        with ThreadingHTTPServer(("localhost",0),Endpoint) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yield "localhost:" + str(server.server_port)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_authorized_annotations_preserve_rename_and_use_exact_host_receipt(self):
+        requests = []
+        ui = {"title":"operator renamed this"}
+        def update(path, headers, body):
+            data = json.loads(body)
+            requests.append((path,headers,data))
+            ui.update(data["annotations"])
+            return 200, {}, b"{}"
+        with self.listener(update) as host:
+            self.env["ANTIGRAVITY_LS_ADDRESS"] = host
+            for args, cid, annotations in [
+                ([], "host-session", {"pinned":True}),
+                (["--set-default-title"], "host-session", {"pinned":True, "title":"📮 Agent Bus Inbox"}),
+                (["--conversation-id","explicit","--title","我的值班室"], "explicit", {"pinned":True, "title":"我的值班室"}),
+            ]:
+                count = len(requests)
+                preview = self.invoke("antigravity", *args, "--dry-run")
+                self.assertEqual((preview["state"],preview["annotations"]), ("preview",annotations))
+                self.assertEqual(len(requests),count)
+                result = self.invoke("antigravity", *args)
+                self.assertEqual((result["pinned"],result["title_is_display_only"]), (True,True))
+                self.assertEqual(len(requests), count+1)
+                path,headers,data = requests[-1]
+                self.assertEqual(path,"/product.v1.ConversationService/UpdateConversation")
+                self.assertEqual(data, {"conversationId":cid,"annotations":annotations})
+                self.assertEqual(ui["title"], annotations.get("title","operator renamed this"))
+                self.assertEqual(headers["Content-Type"],"application/json")
+                self.assertEqual(headers["Connect-Protocol-Version"],"1")
+                self.assertEqual(headers["x-antigravity-csrf-token"],self.csrf)
+                self.assertNotIn("Authorization",headers)
+
+    def test_standby_activation_confirms_only_projectless_creation(self):
+        calls = []
+        def create(path, headers, raw):
+            calls.append((path,headers,json.loads(raw)))
+            return 200, {}, b'{"conversation":{"id":"new-inbox"}}'
+        config = self.cfg.parent.parent / "local config.json"
+        config.write_bytes(bus.EXAMPLE.read_bytes())
+        with self.listener(create) as host, patch.dict(os.environ,dict(self.env, ANTIGRAVITY_LS_ADDRESS=host)):
+            argv = ["inbox","activate","--harness","antigravity"]
+            preview = run_cli(config,*argv)
+            self.assertEqual(preview.returncode,0,preview.stderr)
+            self.assertEqual(json.loads(preview.stdout)["state"],"guidance_only")
+            self.assertEqual(calls,[])
+            applied = run_cli(config,*argv,"--apply")
+        self.assertEqual(applied.returncode,0,applied.stderr)
+        self.assertEqual(len(calls),1)
+        path,headers,body = calls[0]
+        self.assertEqual(path,"/product.v1.ConversationService/CreateConversation")
+        self.assertEqual(headers["x-antigravity-csrf-token"],self.csrf)
+        self.assertEqual(set(body),{"title","prompt"})
+        result = json.loads(applied.stdout)
+        self.assertEqual((result["state"],result["conversation_id"]),("created","new-inbox"))
+        self.assertEqual((result["pin_status"],result["watch_status"]),("unverified","unverified"))
+        self.assertEqual(body["title"],"📮 Agent Bus Inbox")
+        self.assertIn("--set-default-title",body["prompt"][0]["text"])
+        self.assertIn(json.dumps(result["watch_argv"],ensure_ascii=False),body["prompt"][0]["text"])
+        self.assertIn("待宿主回执确认",result["original_chat"])
+        self.assertNotIn(self.csrf,applied.stdout+applied.stderr+json.dumps(body))
+        self.assertFalse((config.parent/"state").exists())
+
+    def test_other_guis_only_offer_copyable_visible_watch(self):
+        with patch("bus.Bus", side_effect=AssertionError), patch("bus.http_json", side_effect=AssertionError):
+            for name in ("codex","deepseek-harness","workbuddy","kimi","zcode","generic"):
+                for apply in (False,True):
+                    result = bus.inbox_activate(argparse.Namespace(config=self.cfg,harness=name,apply=apply))
+                    self.assertEqual(result["state"],"guidance_only")
+                    self.assertIn("明确确认",result["launch_prompt"])
+                    self.assertIn("置顶",result["launch_prompt"])
+                    self.assertIn("归档",result["original_chat"])
+                    self.assertIn("下一步",result["original_chat"])
+        self.assertFalse(self.cfg.parent.exists())
+
+    def test_invalid_inputs_fail_before_network(self):
+        cases = [("ANTIGRAVITY_LS_ADDRESS",x) for x in
+                 ("","example.invalid:80","localhost","localhost:0","localhost:99999","localhost:80/path",
+                  "localhost:80?x","localhost:80#fragment","user@localhost:80","localhost:\t80")]
+        cases.extend((k,v) for k in ("ANTIGRAVITY_CONVERSATION_ID","ANTIGRAVITY_CSRF_TOKEN") for v in ("", "  ", "bad\nheader"))
+        with patch("bus.http_json",side_effect=AssertionError("Unexpected network call")):
+            for key,value in cases:
+                with patch.dict(os.environ,dict(self.env, **{key:value})):
+                    for dry in (True,False):
+                        a = argparse.Namespace(harness="antigravity",title=None,set_default_title=False,conversation_id=None,dry_run=dry)
+                        with self.assertRaises(ValueError):
+                            bus.inbox_pin(a)
+        for args in (["--title",""],["--title"," \t"],["--title","x\ny"],["--conversation-id"," "],
+                     ["--title","custom","--set-default-title"]):
+            self.invoke("antigravity",*args,"--dry-run",ok=False)
+
+    def test_manual_harnesses_use_no_host_network_or_bus_state(self):
+        def deny(*args,**kwargs):
+            self.fail("Unexpected host or Bus access")
+        for harness in ("codex","kimi","deepseek-harness","workbuddy","zcode","generic"):
+            self.env["ANTIGRAVITY_LS_ADDRESS"] = "not-an-address"
+            result = self.invoke(harness)
+            self.assertEqual((result["state"],result["recommended_title"],result["title_is_display_only"]),
+                             ("manual_pin_required","📮 Agent Bus Inbox",True))
+            with patch("bus.Bus",side_effect=deny), patch("bus.http_json",side_effect=deny), patch("socket.getaddrinfo",side_effect=deny):
+                a = argparse.Namespace(cmd="inbox",config=self.cfg,harness=harness,conversation_id=None,
+                                       set_default_title=False,title=None,dry_run=True)
+                self.assertEqual(bus.main(a),result)
+
+    def test_redirect_and_proxy_cannot_forward_host_credential(self):
+        foreign,local = [],[]
+        def sink(*args):
+            foreign.append(True)
+            return 200,{},b"{}"
+        with self.listener(sink) as other:
+            dest = "http://" + other
+            def redirect(*args):
+                local.append(True)
+                return 302,{"Location":dest+"/other"},b""
+            with self.listener(redirect) as host:
+                self.env.update(ANTIGRAVITY_LS_ADDRESS=host, HTTP_PROXY=dest, http_proxy=dest, NO_PROXY="", no_proxy="")
+                self.invoke("antigravity",ok=False)
+            self.assertEqual(local,[True])
+            self.assertEqual(foreign,[])
+
+
+class HarnessCheckTests(Fixture):
+    def test_seven_targets_without_a_station_or_network(self):
+        cfg = self.root / "empty/config.json"
+        env = {k: str(self.root) for k in ("PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "ProgramFiles")}
+        with patch.dict(os.environ, env), patch("bus.subprocess.run") as run, patch("bus.HttpHub") as http:
+            for name in bus.HARNESSES:
+                with self.subTest(name=name):
+                    report = bus.harness_check(name, cfg)
+                    self.assertEqual((report["mode"], report["mode_label"]), ("watch-manual", "守信半自动模式"))
+                    self.assertEqual(report["harness"], name)
+                    self.assertTrue(report["requires_human_confirmation"])
+                    self.assertEqual(report["official_cli"], name not in ("generic", "zcode"))
+                    self.assertTrue(all(s.startswith("https://") for s in report["official_docs"]))
+                    self.assertTrue(report["install_guidance"])
+                    self.assertEqual(report["cli_status"], "unavailable" if name in ("generic", "zcode") else "missing")
+            run.assert_not_called()
+            http.assert_not_called()
+        result = run_cli(cfg, "harness-check", "--harness", "zcode")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["mode"], "watch-manual")
+        self.assertFalse(cfg.parent.exists())
+
+    def test_unverified_path_candidates_are_never_executed(self):
+        for name in ("kimi", "codebuddy"):
+            (self.root / (name + (".exe" if os.name == "nt" else ""))).write_bytes(b"not an official CLI")
+        with patch.dict(os.environ, PATH=str(self.root)), patch("bus.subprocess.run") as run:
+            for name in ("kimi", "workbuddy"):
+                r = bus.harness_check(name, self.root / "none")
+                self.assertEqual((r["cli_status"], r["mode"]), ("unavailable", "watch-manual"))
+                self.assertNotIn(str(self.root), json.dumps(r))
+            run.assert_not_called()
+
+    def test_pinned_native_help_and_failures(self):
+        exe = self.root / ("kimi.exe" if os.name == "nt" else "kimi")
+        shutil.copy2(sys.executable, exe)
+        help_bytes = b"Synthetic reviewed help"
+        pin = dict(executable=str(exe), sha256=bus.disk_digest(exe), help_sha256=claim.sha(help_bytes))
+        self.base["harness_checks"] = {"kimi": pin}
+        self.base["transport"]["token_env"] = "CUSTOM_TOKEN"
+        cfg = self.root / "untouched.json"
+        cfg.write_bytes(transports.encode(dict(self.base, state_dir="absent-state")))
+        protected = ("HUB_TOKEN", "CUSTOM_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "AGENT_BUS_INVITE_PROOF", "NODE_OPTIONS")
+        with patch.dict(os.environ, {k:self.token for k in protected}), patch("bus.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, help_bytes)
+            r = bus.harness_check("kimi", cfg, "example")
+            self.assertEqual((r["cli_status"], r["mode"]), ("ready", "watch-manual"))
+            argv, = run.call_args.args
+            options = run.call_args.kwargs
+            self.assertEqual(argv, [str(exe), "--help"])
+            self.assertEqual(options["cwd"], exe.parent)
+            self.assertFalse(options["shell"])
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            self.assertLessEqual(options["timeout"], 5)
+            self.assertTrue(set(protected).isdisjoint(options["env"]))
+            self.assertNotIn(self.token, json.dumps(r))
+            for rc, stdout in ((1, b""), (0, b""), (0, b"wrong product")):
+                run.return_value = subprocess.CompletedProcess([], rc, stdout)
+                self.assertEqual(bus.harness_check("kimi", cfg)["cli_status"], "broken")
+            run.side_effect = subprocess.TimeoutExpired(argv, 3)
+            self.assertEqual(bus.harness_check("kimi", cfg)["cli_status"], "broken")
+            run.reset_mock()
+            exe.write_bytes(b"changed")
+            self.assertEqual(bus.harness_check("kimi", cfg)["cli_status"], "unavailable")
+            run.assert_not_called()
+        self.assertFalse((self.root / "absent-state").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows WorkBuddy distribution")
+    def test_incomplete_desktop_package(self):
+        root = self.root / "WorkBuddy/resources/app.asar.unpacked/cli"
+        (root / "bin").mkdir(parents=True)
+        (root / "bin/codebuddy").touch()
+        with patch.dict(os.environ, PATH=str(self.root), ProgramFiles=str(self.root), LOCALAPPDATA=str(self.root)), \
+                patch("bus.disk_digest", return_value="8df0f1c7bc6535e5df0b626450228241d874867023adb6c9c8f7b1a882590bf4"), \
+                patch("bus.subprocess.run") as run:
+            self.assertEqual(bus.harness_check("workbuddy", self.root / "absent")["cli_status"], "broken")
+            run.assert_not_called()
+
+    def test_only_accepted_project_and_completed_round_trip_report_auto(self):
+        self.automated({"type":"command", "argv":[sys.executable]})
+        cfg = json.loads(self.b.file.read_bytes())
+        entry = cfg.setdefault("harness_checks", {}).setdefault("generic", {})
+        project = entry.setdefault("accepted_projects", {}).setdefault("example", {})
+        def save():
+            self.b.file.write_bytes(transports.encode(cfg))
+        save()
+        report = bus.harness_check("generic", self.b.file, "example")
+        self.assertEqual(report["mode"], "watch-manual")
+        rid = self.task()
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        project.update(message_id=mid, binding_sha256=report["binding_sha256"])
+        save()
+        result = transports.encode(dict(agent_bus_result=1, kind="done", message_id=mid, body="checked"))
+        with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, result, b"")):
+            self.b.deliver(rid)
+        self.assertEqual(bus.harness_check("generic", self.b.file, "example")["mode"], "watch-manual")
+        with patch.object(self.b.transport, "ack", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self.b.ack([rid])
+        self.assertEqual(bus.harness_check("generic", self.b.file, "example")["mode"], "watch-manual")
+        self.b.ack([rid])
+        live = bus.harness_check("generic", self.b.file, "example")
+        self.assertEqual((live["mode"], live["binding_status"]), ("headless-auto", "accepted"))
+        self.assertEqual(bus.harness_check("generic", self.b.file)["mode"], "watch-manual")
+        cfg["projects"]["example"]["operations"]["review"]["effect"] = "external-send"
+        save()
+        self.assertEqual(bus.harness_check("generic", self.b.file, "example")["mode"], "watch-manual")
+
+
+
+class DistributionTests(unittest.TestCase):
+    def test_recursive_distribution_audit_including_tests(self):
+        audit(ROOT, development=True)
+        with tempfile.TemporaryDirectory() as dest:
+            stage = Path(dest)
+            for name in list(AUDITED) + ["tests/test_bus.py"]:
+                path = stage / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, path)
+            audit(stage)
+            (stage / ".git").mkdir()
+            (stage / ".git" / "index").write_bytes(bytes([255]))
+            for name in ("README.md", "LICENSE", ".gitignore"):
+                (stage / name).write_text("checkout metadata", encoding="utf8")
+            audit(stage, development=True)
+            with self.assertRaises(ValueError):
+                audit(stage)
+            stray = stage / "README.md.py"
+            stray.write_bytes(b"# unexpected code")
+            with self.assertRaises(ValueError):
+                audit(stage, development=True)
+            stray.unlink()
+            (stage / "assets" / "unexpected.json").write_bytes(b"{}")
+            with self.assertRaises(ValueError):
+                audit(stage, development=True)
+
+    def test_python39_syntax_and_stdlib_imports(self):
+        std = Path(sysconfig.get_path("stdlib")).resolve()
+        third_party = [Path(sysconfig.get_path(k)).resolve() for k in ("purelib", "platlib")]
+        for name in claim.FILES:
+            path = ROOT / name
+            if path.suffix != ".py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 9))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    names = [node.module]
+                elif isinstance(node, ast.Import):
+                    names = [i.name for i in node.names]
+                else:
+                    continue
+                for name in names:
+                    spec = importlib.util.find_spec(name.split(".")[0])
+                    if spec is None and name in (("fcntl",) if os.name == "nt" else ("msvcrt","_winapi")):
+                        continue  # The other platform's standard-library file-lock backend.
+                    self.assertIsNotNone(spec)
+                    if spec.origin in ("frozen", "built-in"):
+                        continue
+                    origin = Path(spec.origin).resolve()
+                    if origin in [(ROOT / k).resolve() for k in ("scripts/bus.py", "scripts/transports.py", "scripts/claim.py", "scripts/enrollment.py",
+                                                                  "scripts/maintenance.py", "assets/hub_server.py")]:
+                        continue
+                    native_stdlib = (os.name == "nt" and origin.parent == (Path(sys.base_exec_prefix) / "DLLs").resolve()
+                                     and any(origin.name == name.split(".")[0] + ext
+                                             for ext in importlib.machinery.EXTENSION_SUFFIXES))
+                    self.assertTrue(origin.is_relative_to(std) or native_stdlib, name)
+                    self.assertFalse(any(origin.is_relative_to(p) for p in third_party), name)
+
+
+if __name__ == "__main__":
+    unittest.main()

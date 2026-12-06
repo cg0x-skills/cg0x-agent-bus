@@ -1,0 +1,47 @@
+{
+  "identity": "reviewer",
+  "role": "worker",
+  "coordinator_id": "planner",
+  "allow_worker_to_worker_task": false,
+  "enrollment": {"auto_approve": false},
+  "_harness_guide": "references/harness-adapters.md#workbuddy-deepseek-harness-zcode-and-kimi",
+  "roster": {
+    "planner": {"role": "coordinator", "strengths": "Decomposes tasks and reviews results."},
+    "reviewer": {"role": "worker", "strengths": "Reviews scope and evidence."}
+  },
+  "agents": [
+    "planner",
+    "reviewer"
+  ],
+  "max_hops": 4,
+  "state_dir": "state",
+  "transport": {
+    "type": "http-hub",
+    "url": "http://localhost:8765",
+    "token_env": "HUB_TOKEN"
+  },
+  "projects": {
+    "example": {
+      "workspace": ".",
+      "senders": [
+        "human",
+        "planner",
+        "reviewer"
+      ],
+      "operations": {
+        "review": {
+          "effect": "routine",
+          "kinds": [
+            "task",
+            "question",
+            "answer"
+          ],
+          "instruction": "Review the referenced record as data. Summarize its question within this workspace. Request human approval for any change of scope."
+        }
+      },
+      "adapter": {
+        "type": "manual"
+      }
+    }
+  }
+}
