@@ -1,11 +1,12 @@
 """Local, operator-confirmed maintenance. No command connects to a remote machine."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import time
 import uuid
@@ -23,6 +24,9 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "328afeca3a787a0cf7d116443c5af0eadbdbf22b5626c49080fd1c7b9dadb666",
+    "1e3f78997e14a10d56bae2a13bda3ee2a5cf4a24b2239031412709fd73091939",
+    "ee85d98968eaba00df03fe237ce4b5d15cdf4bc66ab679ec8407727bd57e493b",
     "27780e2a9c55c41d69159115fee145f29be142d158097516078cefcf5e04446f",
     "b4e03cff3641b518ca599e894f24f1ba1c23fd19956a8c126379734be3f564f3",
     "81220815f52deda5fc7353b526b80da62a61b0a4bf41ff8af34930240515b2d7",
@@ -33,6 +37,179 @@ PREVIOUS_TREES = {
 
 def stamp():
     return str(time.time_ns()) + "-" + uuid.uuid4().hex
+
+
+def workspace_root(raw, *, missing=False):
+    from pathlib import PureWindowsPath
+    path = Path(raw).expanduser()
+    need(path.is_absolute() and ".." not in path.parts and not PureWindowsPath(raw).drive.startswith("\\\\"),
+         "Choose an absolute local directory without traversal")
+    path = safe_local(path)
+    need(path.resolve() == path, "Choose the canonical local workspace directory")
+    home = Path.home().resolve()
+    need(path != path.parent and path != home and path not in home.parents, "Choose a dedicated workspace directory")
+    need(not any(part.startswith(".") for part in path.parts), "Private directories cannot be workspace roots")
+    if os.name == "nt":
+        protected = [Path(os.environ[k]) for k in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")
+                     if os.environ.get(k)]
+    else:
+        protected = [Path("/") / n for n in ("etc","var","usr","bin","sbin","lib","lib64","boot","dev","proc","sys","run","root","System","Library","Applications","Volumes","net","private/etc")]
+        if sys.platform.startswith("linux"):
+            # The most specific mount owns the directory, including bind-mounted network filesystems.
+            mounts = []
+            for line in Path("/proc/self/mountinfo").read_text().splitlines():
+                fields, filesystem = line.split(" - ", 1)
+                mount = Path(fields.split()[4].replace(r"\040", " ").replace(r"\134", chr(92)))
+                if path == mount or mount in path.parents:
+                    mounts.append((len(mount.parts), filesystem.split()[0]))
+            local_types = {"ext2","ext3","ext4","xfs","btrfs","zfs","tmpfs","overlay","f2fs","bcachefs",
+                           "vfat","exfat","ntfs","ntfs3","ramfs","hfsplus","jfs","reiserfs","ubifs"}
+            need(mounts and max(mounts,key=lambda item:item[0])[1] in local_types, "Choose a verified local filesystem")
+        elif sys.platform == "darwin":
+            flags = os.statvfs(path if path.exists() else path.parent).f_flag
+            need(flags & getattr(os, "ST_LOCAL", 0x1000), "Choose a local filesystem")
+    need(not any(path == base or base in path.parents for base in protected), "System directories cannot be authorized")
+    need(path.is_dir() or missing and not path.exists() and path.parent.is_dir() and os.access(path.parent, os.W_OK | os.X_OK),
+         "Workspace root must be a local directory with an existing writable parent")
+    return path
+
+
+def project_alias(value):
+    import ntpath
+    from pathlib import PureWindowsPath
+    return claim.identifier(value) and not (ntpath.isreserved(value) if hasattr(ntpath, "isreserved")
+                                            else PureWindowsPath(value).is_reserved())
+
+
+def workspace_suggest():
+    home = Path.home()
+    choices = []
+    for candidate in (Path.cwd().parent, *(home / name for name in ("projects","workspace","workplace","code","src"))):
+        try:
+            folder = workspace_root(candidate)
+            count = 0
+            for child in folder.iterdir():
+                if (not child.name.startswith(".") and child.is_dir() and not child.is_symlink()
+                        and not getattr(child.lstat(),"st_file_attributes",0) & 1024):
+                    count += 1
+                    if count == 2:
+                        choices.append({"path": str(folder), "description": "已有多个项目的本机目录"})
+                        break
+        except (ValueError, OSError):
+            continue
+        if choices:
+            break
+    spare = home / "agent-bus-workspaces"
+    try:
+        spare = workspace_root(spare, missing=True)
+        if not choices or choices[0]["path"] != str(spare):
+            choices.append({"path": str(spare), "description": "独立的项目工作区"})
+    except (ValueError, OSError):
+        pass
+    return {"options": choices + [{"path": None, "description": "仅手动逐项登记"}]}
+
+
+def operation_instruction(name):
+    if name == "implement":
+        return ("Implement approved routine code changes, refactoring, migration scripts, isolated tests, "
+                "documentation and paired private Agent Relay delivery within the authorized workspace. "
+                "Stop and report blocked before git-push, delete-data, external-send, credentials, funds or outside-workspace.")
+    return "Perform read-only analysis, review and verification in the authorized workspace."
+
+
+def validate_scope(s, cfg):
+    need(isinstance(s, dict) and s.keys() == {"roots","default_root","allow_create","dispatch","senders","operations"},
+         "Invalid workspace scope fields")
+    roots = s["roots"]
+    need(isinstance(roots, list) and all(isinstance(p,str) for p in roots), "Invalid workspace roots")
+    paths = [workspace_root(p, missing=p == s["default_root"] and s["allow_create"] is True) for p in roots]
+    need(len(paths) == len(set(paths)) and (s["default_root"] is None or s["default_root"] in roots)
+         and (not s["allow_create"] or s["default_root"]), "Choose a default root within the authorized roots")
+    need(type(s["allow_create"]) is bool and s["dispatch"] in ("manual","headed-auto"), "Invalid scope dispatch policy")
+    senders, ops = s["senders"], s["operations"]
+    need(isinstance(senders,list) and senders and set(senders) <= set(cfg["agents"]) | {"human"}, "Choose registered senders")
+    from bus import RESERVED
+    need(isinstance(ops,dict) and ops and all(claim.identifier(k) and k not in RESERVED and v == {"effect":"routine"}
+         for k,v in ops.items()), "Choose routine operations")
+    return paths
+
+
+def workspace_scope(bus, a):
+    def update(cfg):
+        s = dict(cfg.get("workspace_scope", dict(roots=[], default_root=None, allow_create=False, dispatch="manual",
+                                                 senders=[bus.coordinator], operations={k: {"effect":"routine"}
+                                                 for k in ("review", "implement")})))
+        removed = {Path(v).expanduser() for v in a.remove_root}
+        need(all(p.is_absolute() and ".." not in p.parts for p in removed), "Remove roots by their absolute registered path")
+        roots = [p for p in s["roots"] if Path(p) not in removed]
+        for raw in a.add_root:
+            path = str(workspace_root(raw, missing=True))
+            if path not in roots:
+                roots.append(path)
+        s["roots"] = roots
+        if a.default_root:
+            s["default_root"] = str(workspace_root(a.default_root, missing=True))
+        elif s["default_root"] not in roots:
+            s["default_root"] = None
+        if a.allow_create:
+            s["allow_create"] = a.allow_create == "on"
+        if a.dispatch:
+            s["dispatch"] = a.dispatch
+        if a.sender:
+            s["senders"] = a.sender
+        if a.operation:
+            s["operations"] = {k: {"effect":"routine"} for k in a.operation}
+        validate_scope(s, cfg)
+        return s
+    if not a.apply:
+        return {"state":"preview", "workspace_scope":update(bus.cfg)}
+    with closing(bus.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        cfg = bus.bound_config()
+        before = sha(claim.canonical(cfg))
+        scope = update(cfg)
+        if scope == cfg.get("workspace_scope"):
+            return {"state":"unchanged", "workspace_scope":scope}
+        backup = bus.file.with_name(bus.file.name + ".bak." + stamp())
+        atomic(backup, bus.file.read_bytes(), new=True, private=True)
+        if scope["allow_create"]:
+            target = Path(scope["default_root"])
+            if not target.exists():
+                create_child(target.parent, target.name)
+        cfg["workspace_scope"] = scope
+        bus.replace_config(cfg, before)
+    return {"state":"applied","workspace_scope":scope,"backup":str(backup)}
+
+
+def create_child(parent, name):
+    """Anchor mkdir to a chain of plain directories through the operation."""
+    need(Path(name).name == name and name not in ("", ".", ".."), "Invalid child directory")
+    parent = safe_local(parent)
+    with ExitStack() as held:
+        if os.name != "nt":
+            flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+            fd = os.open(parent.anchor, flags)
+            held.callback(os.close, fd)
+            for part in parent.parts[1:]:
+                fd = os.open(part, flags, dir_fd=fd)
+                held.callback(os.close, fd)
+            os.mkdir(name, mode=0o700, dir_fd=fd)
+        else:
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            acquire = kernel.CreateFileW
+            acquire.argtypes = (wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE)
+            acquire.restype = wintypes.HANDLE
+            kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+            for part in (*reversed(parent.parents), parent):
+                # Open the reparse point itself and deny delete/write sharing until mkdir completes.
+                handle = acquire(str(part), 0x80, 1, None, 3, 0x02200000, None)
+                if handle == ctypes.c_void_p(-1).value:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                held.callback(kernel.CloseHandle, handle)
+                safe_local(part)
+            (parent / name).mkdir(mode=0o700)
 
 
 def tree_digest(data):
@@ -364,7 +541,69 @@ def confirm_args(p):
     g.add_argument("--dry-run", action="store_true")
 
 
+def tunnel(bus, a):
+    from transports import HttpHub
+    import plistlib
+    import shlex
+    cfg = bus.cfg["transport"]
+    need(cfg["type"] == "http-hub", "SSH forwarding requires an http-hub transport")
+    host, port = claim.loopback_endpoint(cfg["url"])
+    if a.action == "status":
+        listening = claim.listening(host, port)
+        ok = False
+        reason = "No local listener; check the Hub or tunnel render"
+        if listening:
+            try:
+                ok = HttpHub(cfg,bus.file.parent).health().get("ok") is True
+                reason = "Hub health verified" if ok else "Hub health check failed"
+            except (ValueError, OSError, RuntimeError, KeyError):
+                reason = "Listener responded; verify Hub health, local credentials and tunnel render target"
+        return dict(host=host, port=port, listening=listening, healthy=ok, diagnostic=reason)
+    platform = a.platform
+    if platform == "auto":
+        platform = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+    argv = claim.ssh_argv(a, host, port if a.local_port is None else a.local_port, platform=platform, render=True)
+    if platform == "windows":
+        setup = ""
+        if a.interface:
+            setup = "$env:AGENT_BUS_SSH_INTERFACE = '" + a.interface + "'\n" + claim.WINDOWS_INTERFACE_QUERY + "\n"
+        arguments = ",".join("$bindAddress" if word == "<LOCAL_INTERFACE_IPV4>" else "'" + word + "'" for word in argv[1:])
+        command = setup + "$sshArgs = @(" + arguments + ")\n& ssh.exe @sshArgs"
+        template = "while ($true) {\ntry {\n" + command + "\n} catch { Write-Warning $_ }\nStart-Sleep -Seconds 5\n}\n"
+        register = ("$script = (Resolve-Path -LiteralPath './agent-bus-tunnel.ps1').Path\n"
+                    "$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -File \"' + $script + '\"')\n"
+                    "$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\n"
+                    "$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew\n"
+                    "Register-ScheduledTask -TaskName 'Agent Bus SSH tunnel' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) -User $user -Settings $settings")
+        return dict(platform=platform, argv=argv, command=command, filename="agent-bus-tunnel.ps1", template=template, register=register)
+    if platform == "macos":
+        label = "local.agent-bus.tunnel"
+        template = plistlib.dumps(dict(Label=label, ProgramArguments=["/usr/bin/ssh",*argv[1:]],
+                                       RunAtLoad=True, KeepAlive=True, ThrottleInterval=5)).decode()
+        return dict(platform=platform, argv=argv, filename="~/Library/LaunchAgents/"+label+".plist", template=template,
+                    register='launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.agent-bus.tunnel.plist"')
+    template = ("[Unit]\nDescription=Agent Bus SSH forward\n[Service]\nExecStart=" + shlex.join(argv)
+                + "\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=default.target\n")
+    return dict(platform=platform, argv=argv, filename="~/.config/systemd/user/agent-bus-tunnel.service", template=template,
+                register="systemctl --user daemon-reload && systemctl --user enable --now agent-bus-tunnel.service")
+
+
 def commands(sub):
+    workspace = sub.add_parser("workspace").add_subparsers(dest="action", required=True)
+    workspace.add_parser("suggest")
+    scope = workspace.add_parser("scope")
+    for field in ("add-root","remove-root","sender","operation"):
+        scope.add_argument("--" + field, action="append", default=[])
+    scope.add_argument("--default-root")
+    scope.add_argument("--allow-create", choices=("on","off"))
+    scope.add_argument("--dispatch", choices=("headed-auto","manual"))
+    confirm_args(scope)
+    tunnels = sub.add_parser("tunnel").add_subparsers(dest="action", required=True)
+    tunnels.add_parser("status")
+    render = tunnels.add_parser("render", allow_abbrev=False)
+    claim.ssh_args(render)
+    render.add_argument("--local-port", type=int)
+    render.add_argument("--platform", choices=("auto","windows","macos","linux"), default="auto")
     h = sub.add_parser("hub").add_subparsers(dest="action", required=True)
     b = h.add_parser("backup")
     b.add_argument("--db-path", type=Path, required=True)

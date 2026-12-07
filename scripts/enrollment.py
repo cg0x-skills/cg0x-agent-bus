@@ -153,7 +153,11 @@ def handoff(endpoint, code, rid, digest, master, key, source, data, auto=False):
             "独立、置顶的 " + claim.INBOX_TITLE + " watch；先确认，再创建、置顶、监听。分别报告实际回执或仅已给出启动句。"
             "告知用户用途、可改名和下一步；支持 OS daemon 时，可再经确认停掉 watch、归档聊天，"
             "改用侧边栏不再可见的纯后台守护。回到原聊天交付时，请将下面的提醒与派单模板一起展示给用户。\n\n"
-            + claim.INBOX_USAGE + "\n\n~~~python\n" + helper + "\n~~~")
+            + claim.INBOX_USAGE + "\n" + claim.SCOPE_GUIDE
+            + ("\n跨机通过 SSH 转发至只监听回环的远端 Hub。仅用本机可信别名传 --ssh-host ALIAS；"
+               "临时隧道在认领结束时关闭，常驻模板见 tunnel render。" if endpoint.startswith("http://")
+               and claim.loopback(claim.parse.urlsplit(endpoint).hostname) else "")
+            + "\n\n~~~python\n" + helper + "\n~~~")
 
 
 def create(bus, a):
@@ -305,7 +309,9 @@ def register(bus, row, apply):
             db.execute("UPDATE enroll_issues SET doc=? WHERE code=?", (canonical(record), code))
     need(record["report_id"] == row["id"], "Report mismatch")
     cfg = current_config(bus)
-    need(agent in cfg["agents"] and cfg.get("roster", {}).get(agent) == contact, "Registered membership changed")
+    current_contact = dict(cfg.get("roster", {}).get(agent, {}))
+    current_contact.pop("allow_new_projects", None)  # Local addressing consent is independent of enrollment.
+    need(agent in cfg["agents"] and current_contact == contact, "Registered membership changed")
     details = dict(version=1, thread_id=code, invite_id=record["invite_id"], master_id=bus.me,
                    agent_id=agent, report_id=row["id"], nonce=record["nonce"])
     dest = "bus:inbox:" + agent
@@ -443,6 +449,7 @@ def commands(sub):
     g.add_argument("--apply", action="store_true")
     g.add_argument("--dry-run", action="store_true")
     setup.add_argument("--scenario", choices=("local-dir","local","existing","remote"))
+    setup.add_argument("--harness", help="Local GUI harness for the standby guide")
     setup.add_argument("--endpoint")
     setup.add_argument("--agent-id")
     setup.add_argument("--token-file", type=Path)
@@ -569,7 +576,7 @@ def reconcile(path, opts):
             m.atomic(path, encode(cfg))
     doctor = protocol.main(argparse.Namespace(config=path, cmd="doctor"))
     result = dict(state="ready", doctor=doctor, backup=str(backup) if backup else None, added=sorted(additions),
-                  standby=claim.standby_guide(path, ROOT))
+                  standby=claim.standby_guide(path, ROOT, harness=getattr(opts,"harness",None) or cfg.get("harness")))
     if inv:
         result.update(create(protocol.Bus(path), argparse.Namespace(ttl=1800, expected_agent=None, auto_approve=False,
                       confirm_roster_write=False, relay_ref=None, skill_url=None, package_file=None,
@@ -584,9 +591,10 @@ def remote_plan(path, token, endpoint, apply, active=None):
     bundle = pack(audited_files())
     digest = sha(bundle)
     guide = (
-        "# Remote Hub deployment\n\nConfirm the host, account, HTTPS ingress, storage, service owner and maintenance window. "
+        "# Remote Hub deployment\n\nConfirm the host, account, storage, service owner and maintenance window. "
         "Cloud sandboxes cannot reach a desktop local-dir or its local SSH forward. Use an authorized HTTPS endpoint. "
-        "A managed pair of computers can use an approved SSH tunnel. No remote command has been run.\n\n"
+        "For personal devices bind the remote Hub to loopback port 56000 and use tunnel render for a private SSH forward. "
+        "This requires only the existing SSH endpoint. No remote command has been run.\n\n"
         "1. Transfer the reviewed skill ZIP and its independently confirmed SHA-256 to a private staging directory. "
         "Verify the ZIP before extracting. Send the key separately via an authenticated secret channel into a private incoming file. "
         "Never include the key in the bundle, command line, chat or logs. POSIX permissions: directory 700, file 600. "
@@ -597,7 +605,7 @@ def remote_plan(path, token, endpoint, apply, active=None):
         "Retain snapshot.json and check integrity. After approval quiesce writers and stop only the identified service using its recorded supervisor.\n"
         "3. Fresh loopback example: python -I -B -X utf8 BUS_SCRIPT hub upgrade --target SERVICE_DIR --credential-source INCOMING_KEY. "
         "Review the JSON; repeat with --apply. Start SERVICE_DIR/assets/hub_server.py with --directory SERVICE_DIR/data "
-        "--token-file SERVICE_DIR/hub.token --port PORT using the approved supervisor. Terminate TLS at the trusted gateway.\n"
+        "--token-file SERVICE_DIR/hub.token --port 56000 using the approved supervisor. For HTTPS clients terminate TLS at the trusted gateway.\n"
         "4. Existing FastAPI message-hub: python -I -B -X utf8 BUS_SCRIPT hub upgrade --flavor message-hub --target SERVICE_DIR "
         "--db-path LIVE_DB --token-file PRIVATE_KEY --existing-token-env HUB_TOKEN --credential-source INCOMING_KEY "
         "--service-file REVIEWED_APP --expected-sha256 APP_SHA256. Run within the original service credential context or use "
@@ -667,7 +675,7 @@ def setup(config_path, opts=None):
         mode = input("1. One computer (1, default), local HTTP server (2), or several devices/cloud (3)? ").strip()
         mode = {"":"local-dir","1":"local-dir","2":"local","3":"cross"}.get(mode,mode)
         if mode == "cross":
-            mode = input("Existing trusted HTTPS Hub (existing) or prepare a remote deployment (remote)? ").strip()
+            mode = input("Existing loopback SSH forward or HTTPS Hub (existing), or prepare remote Hub (remote)? ").strip()
     need(mode in ("existing","local","remote","local-dir"), "Choose a listed Hub scenario")
     default = str(path.parent / "mail") if mode == "local-dir" else ("http://localhost:8765" if mode == "local" else "")
     endpoint = (opts.endpoint if scripted else input("Hub URL or shared folder (enter for scenario default): ").strip()) or default
@@ -734,6 +742,8 @@ def setup(config_path, opts=None):
     cfg = dict(identity=identity, role=role, coordinator_id=identity, agents=[identity], roster={},
                enrollment={"auto_approve": policy == "named-auto"}, allow_worker_to_worker_task=False,
                max_hops=4, state_dir="state-" + identity, transport=transport, projects=projects)
+    if getattr(opts,"harness",None):
+        cfg["harness"] = opts.harness
     preview = dict(state="preview", mode=mode, config_file=str(path), config=cfg, invite_for=expected,
                    will_start_local_hub=mode == "local", will_post_embedded_invitation=True)
     if getattr(opts, "dry_run", False):
@@ -800,7 +810,7 @@ def setup(config_path, opts=None):
             service.stdin.write(b"K")
             service.stdin.flush()
         return {"state": "ready", "doctor": doctor, "local_hub_pid": server_pid,
-                "standby": claim.standby_guide(path, ROOT), **result}
+                "standby": claim.standby_guide(path, ROOT, harness=cfg.get("harness")), **result}
     except BaseException:
         if service:
             try:

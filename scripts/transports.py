@@ -275,17 +275,23 @@ class HttpHub:
 
 
 class LocalDir:
-    def __init__(self, path):
+    reader = False
+
+    def __init__(self, path, reader=False):
         path = Path(path)
-        path.mkdir(parents=True, exist_ok=True)
         self.db = path / "messages.sqlite3"
+        self.reader = reader
+        if reader:
+            return
+        path.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as conn, conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY, channel TEXT NOT NULL, payload TEXT NOT NULL, reply_to TEXT,
                 created_at REAL NOT NULL, thread_id TEXT, status TEXT NOT NULL, acked_at REAL)""")
 
     def connect(self):
-        conn = sqlite3.connect(self.db, timeout=15)
+        conn = (sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True, timeout=1)
+                if self.reader else sqlite3.connect(self.db, timeout=15))
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -323,6 +329,8 @@ class LocalDir:
             return {"deleted": 0, "acked": cur.rowcount}
 
     def history(self, limit=50, status="all", order="desc", channel=None, thread_id=None, prefix=None):
+        if self.reader and not self.db.exists():
+            return {"items": []}
         where, values = [], []
         for key, value in (("channel", channel), ("thread_id", thread_id), ("status", None if status == "all" else status)):
             if value is not None:
@@ -347,9 +355,21 @@ class AgentRelay:
         self.script = str(Path(script).resolve(strict=True))
         self.own_channel = own_channel
 
+    read_deadline = None
+
     def run(self, *args):
-        result = subprocess.run([sys.executable, "-X", "utf8", self.script, *args],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=60)
+        timeout = 60
+        if self.read_deadline is not None:
+            timeout = min(timeout, self.read_deadline - time.monotonic())
+            if timeout <= 0:
+                raise ReadDeadline()
+        try:
+            result = subprocess.run([sys.executable, "-X", "utf8", self.script, *args],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if self.read_deadline is not None and time.monotonic() >= self.read_deadline:
+                raise ReadDeadline() from None
+            raise
         return json.loads(result.stdout.decode("utf-8"))
 
     def put(self, channel, kind, rid, body, parent=None):
@@ -376,10 +396,10 @@ class AgentRelay:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
 
-    def rows(self, channel):
+    def rows(self, channel, order="asc"):
         records = self.run("list", "--project", channel)
         acked = {r["parent"]: self.timestamp(r["created"]) for r in records if r["kind"] == "note"}
-        for r in reversed(records):
+        for r in (reversed(records) if order == "asc" else records):
             if r["kind"] == "work":
                 body = self.run("read", r["id"])
                 stamp = acked.get(r["id"])
@@ -401,9 +421,13 @@ class AgentRelay:
         return {"deleted": 0, "acked": len(targets)}
 
     def history(self, channel, limit=50, status="all", order="desc", thread_id=None):
-        rows = [r for r in self.rows(channel) if (status == "all" or r["status"] == status) and
-                (thread_id is None or r["thread_id"] == thread_id)]
-        return {"items": (rows if order == "asc" else rows[::-1])[:limit]}
+        items = []
+        for row in self.rows(channel, order):
+            if (status == "all" or row["status"] == status) and (thread_id is None or row["thread_id"] == thread_id):
+                items.append(row)
+                if len(items) == limit:
+                    break
+        return {"items": items}
 
     def health(self):
         self.run("list", "--project", self.own_channel)

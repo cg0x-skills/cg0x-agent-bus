@@ -5,11 +5,14 @@ from contextlib import closing
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import socket
+import subprocess
 import sqlite3
 import stat
 import string
@@ -365,27 +368,50 @@ INBOX_USAGE = (
     "执行者在登记的项目聊天里工作和回报：完成后向原发件人回复 done，遇到高风险先暂停并上报 blocked。"
     "两种回报都用 `--reply-to <来信传输ID>` 关联原任务。Worker 的 blocked 默认送负责人；"
     "原任务来自负责人或触及安全红线时另送 human。新发现的红线用 `--safety-effect` 标明。"
+    "项目执行者直接向 Master 回报，等待本地人工确认前先发 blocked，获准完成后对同一原信发 done。"
+    "Master 派单首选一次调用 bus.py --config CONFIG send ... --wait-reply；超时后用 wait-reply --reply-to TASK_ID 续等；"
+    "收到 blocked 后可加 --after-id BLOCKED_ID 续等。"
 )
 
 
-def standby_guide(config, skill_root, *, created=False):
+SCOPE_GUIDE = ("安装收尾或首次接单前运行 workspace suggest，结合本机项目给出 2～3 个编号选项，含手动登记。"
+               "操作者选定后按确认的根目录、发件人和常规操作执行 workspace scope ... --apply。"
+               "需要向新项目派单的 Master 在本机用 peer add --allow-new-projects 为该 Worker 开启寻址。")
+
+HEADED_GUIDE = ("先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
+                "复用或创建该目录的项目聊天，通过宿主跨聊天转交来信 ID 和本机登记的操作。"
+                "仅在项目接单后执行 ack ID --handoff-receipt 项目回执。manual 或未授权项目保持 pending。"
+                "awaiting-handoff 时先核对此前投递，防止重复开聊。")
+
+
+def standby_guide(config, skill_root, *, created=False, harness=None):
     watch = [sys.executable, "-I", "-B", "-X", "utf8", str(Path(skill_root) / "scripts/bus.py"),
              "--config", str(config), "watch"]
     purpose = "独立收件箱只守信、转交到登记项目并记录回执，项目工作留在项目聊天。展示名随时可改。"
+    if harness == "deepseek-harness":
+        guidance = ("DeepSeek Harness 0.2.1.0 缺少退出唤醒、跨会话派活和程序化建聊置顶。"
+                    "禁止用作常驻带头 Inbox；循环 job_output 每约 10 分钟唤醒模型并消耗 token。"
+                    "请按需手动 poll，或在配置 DEEPSEEK_API_KEY 与已验收适配器后，经明确确认启用 OS daemon。")
+        return dict(state="guidance_only", recommended_title=INBOX_TITLE, watch_argv=[], launch_prompt=guidance,
+                    original_chat=INBOX_USAGE + "\n\n" + guidance + "下一步可手动查信，交付后按接单回执归档。" + SCOPE_GUIDE)
+    posture = {
+        "antigravity": "用可唤醒本会话的异步后台 watch --interval 5，启动后结束回合，由退出通知唤醒。",
+        "codex": "**保持当前回合阻塞在 watch --interval 5 工具调用内，零 token 等待 JSON。严禁用短 yield_time_ms 提前放回后台并结束回合。**",
+    }.get(harness, "先核实宿主能力，确认退出可唤醒才用后台 watch，否则阻塞等待。两者均不可用时告知用户需要手动 poll。")
     launch = ("请先核实这份配置是否已有 watch 或 daemon，已有监听时复用。Antigravity 可先预演本机参数 "
               + json.dumps(watch[:-1] + ["inbox","activate","--harness","antigravity"], ensure_ascii=False)
               + "，仅在宿主支持且我明确确认创建、置顶和启动后加 --apply。其他 GUI 或手动操作时，请展示步骤并等我明确确认，"
               "再新建无业务项目的独立会话，命名为 " + INBOX_TITLE + " 并置顶或星标。"
-              "在该会话中按以下 JSON 参数数组启动可通知会话的后台 watch，路径逐项按数据传入："
-              + json.dumps(watch, ensure_ascii=False) + "。来信按登记项目转交，取得交付回执后归档，再次等待。"
-              "请将创建、置顶、开始等待的实际结果分别告诉我；宿主无法唤醒聊天时，说明还需人工值守。")
+              + posture + "按以下 JSON 参数数组启动监听（默认间隔 5 秒），路径逐项按数据传入："
+              + json.dumps(watch, ensure_ascii=False) + "。" + HEADED_GUIDE +
+              "处理后再次等待，请分别报告创建、置顶和开始等待的实际结果。")
     switch = ("若当前宿主和系统支持 OS daemon，随时可要求“关掉置顶窗口切纯后台 daemon”。"
               "确认切换后先停止 watch 和自动重启等待，核实已退出，再用同一配置启动并验证唯一后台监听。"
               "关停并归档可见收件箱后，侧边栏将不再显示它。沿用项目、配置和投递账本。")
     summary = "已创建独立收件箱；置顶和 watch 启动待宿主回执确认。" if created else "已给出置顶收件箱的启动句。"
     return dict(state="created" if created else "guidance_only", recommended_title=INBOX_TITLE, watch_argv=watch, launch_prompt=launch,
                 original_chat=INBOX_USAGE + "\n\n" + summary + purpose + switch
-                + "下一步可邀请另一台设备、登记本机项目，或在授权项目内发送测试任务。")
+                + "下一步可邀请另一台设备、登记本机项目，或在授权项目内发送测试任务。" + SCOPE_GUIDE)
 
 
 def check_handshake(config, transport, code, seconds, skill_root=None):
@@ -404,7 +430,7 @@ def check_handshake(config, transport, code, seconds, skill_root=None):
     waiting = {"state": "awaiting_welcome_and_ping"}
     result = wait_for(transport, seconds, 1, waiting, observe, {waiting["state"]})
     if result["state"] == "ping_answered":
-        result["standby"] = standby_guide(config, skill_root or old["target"])
+        result["standby"] = standby_guide(config, skill_root or old["target"], harness=old["report"].get("harness"))
         if seconds:
             return dict(result, state="connected", report_id=old["report_id"])
     return result
@@ -420,7 +446,111 @@ def after_report(config, transport, args, old, result):
     return dict(result, installed=old["target"], worker_config=str(config)) | receipt
 
 
+def loopback_endpoint(endpoint):
+    check_http_endpoint(endpoint)
+    u = parse.urlsplit(endpoint)
+    need(u.scheme == "http" and loopback(u.hostname) and "%" not in u.hostname and u.port != 0,
+         "SSH forwarding requires a loopback HTTP Hub")
+    return u.hostname, u.port or 80
+
+
+def ssh_args(parser):
+    parser.add_argument("--ssh-host")
+    parser.add_argument("--ssh-key")
+    parser.add_argument("--ssh-port", type=int, default=22)
+    parser.add_argument("--remote-port", type=int, default=56000)
+    parser.add_argument("--interface", help="Local SSH source network interface")
+
+
+WINDOWS_INTERFACE_QUERY = (
+    "$addresses = @(Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias $env:AGENT_BUS_SSH_INTERFACE "
+    "-ErrorAction Stop | Where-Object { $_.AddressState -eq 'Preferred' -and -not $_.SkipAsSource })\n"
+    "if ($addresses.Count -ne 1) { throw 'Expected one preferred IPv4 address on the selected interface' }\n"
+    "$bindAddress = ([ipaddress]$addresses[0].IPAddress).ToString()")
+
+
+def windows_interface_address(interface):
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    result = subprocess.run([str(powershell),"-NoProfile","-NonInteractive","-Command",
+                             WINDOWS_INTERFACE_QUERY + "\n$bindAddress"], shell=False,
+                            env=dict(os.environ,AGENT_BUS_SSH_INTERFACE=interface), stdin=subprocess.DEVNULL,
+                            capture_output=True,timeout=10)
+    need(result.returncode == 0, "Unable to resolve one local IPv4 address for the selected interface")
+    return str(ipaddress.IPv4Address(result.stdout.decode("ascii").strip()))
+
+
+def ssh_argv(args, host, port, *, platform=None, render=False):
+    def token(value, extra):
+        return (isinstance(value,str) and value and not value.startswith("-") and
+                all(c in string.ascii_letters + string.digits + extra for c in value))
+    need(token(args.ssh_host, "-_."), "Use a local SSH config host alias")
+    need(all(type(n) is int and 0 < n < 65536 for n in (port,args.remote_port,args.ssh_port)), "Invalid port")
+    argv = ["ssh","-N","-T","-a","-x",
+            "-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ExitOnForwardFailure=yes",
+            "-o","ServerAliveInterval=20","-o","ServerAliveCountMax=3","-o","ControlMaster=no","-S","none",
+            "-o","ForkAfterAuthentication=no","-o","ConnectTimeout=8","-p",str(args.ssh_port)]
+    if args.ssh_key is not None:
+        from pathlib import PureWindowsPath
+        need(token(args.ssh_key, "-_./:\\") and (Path(args.ssh_key).is_absolute() or PureWindowsPath(args.ssh_key).is_absolute())
+             and not PureWindowsPath(args.ssh_key).drive.startswith("\\\\"), "Use an absolute local SSH key path")
+        argv += ["-o","IdentitiesOnly=yes","-i",args.ssh_key]
+    if args.interface is not None:
+        interface = args.interface
+        need(interface and not interface.startswith("-") and all(c.isalnum() or c in "-_." for c in interface),
+             "Invalid network interface")
+        windows = os.name == "nt" if platform is None else platform == "windows"
+        if windows:
+            address = "<LOCAL_INTERFACE_IPV4>" if render else windows_interface_address(interface)
+            argv += ["-4","-b",address]
+        else:
+            argv += ["-B",interface]
+    bind = f"[{host}]" if ":" in host else host
+    need(loopback(host) and "%" not in host, "Use a loopback bind address")
+    return argv + ["-L", f"{bind}:{port}:127.0.0.1:{args.remote_port}", args.ssh_host]
+
+
+def listening(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
 def claim(args):
+    if getattr(args, "ssh_host", None) is None:
+        need(not getattr(args,"ssh_key",None) and not getattr(args,"interface",None) and getattr(args,"ssh_port",22) == 22
+             and getattr(args,"remote_port",56000) == 56000, "Supply a local --ssh-host for tunnel options")
+        return claim_connected(args)
+    host, port = loopback_endpoint(args.hub_url)
+    argv = ssh_argv(args, host, port)
+    process = None
+    try:
+        if not listening(host, port):
+            process = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 10
+            while True:
+                need(process.poll() is None, "SSH exited before the forward became ready")
+                if listening(host, port):
+                    break
+                need(time.monotonic() < deadline, "SSH tunnel readiness timed out")
+                time.sleep(0.1)
+        result = claim_connected(args)
+        return dict(result, tunnel="reused" if process is None else "temporary",
+                    next_tunnel="Use tunnel render with your local SSH alias for a persistent forward")
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def claim_connected(args):
     check_code(args.code)
     need(identifier(args.master_id) and len(args.expected_sha256) == 64 and
          all(c in "0123456789abcdef" for c in args.expected_sha256), "Trusted master ID and SHA-256 are required")
@@ -526,6 +656,7 @@ def claim(args):
 
 
 def claim_args(parser):
+    ssh_args(parser)
     for name in ("hub-url", "code", "expected-sha256", "master-id", "invite-id"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--agent-id")

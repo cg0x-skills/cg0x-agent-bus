@@ -22,11 +22,15 @@ import claim
 import enrollment
 import maintenance
 
-from transports import AgentRelay, HttpHub, LocalDir, encode, http_json, loopback
+from transports import AgentRelay, HttpHub, LocalDir, ReadDeadline, encode, http_json, loopback
 from urllib.parse import urlsplit
 
 TERMINAL = {"ack", "done", "fyi", "blocked"}
 KINDS = TERMINAL | {"task", "question", "answer"}
+WAIT_KINDS = "done,blocked,answer"
+WAIT_INTERVAL = 5
+WAIT_TIMEOUT = 3600
+READ_DELAYS = (1, 2, 4, 8)
 RESERVED = {"git-push", "delete-data", "external-send", "credentials", "funds", "outside-workspace"}
 BLOCK_REASONS = {"unauthorized_task_sender", "project_or_sender_unregistered", "operation_not_allowed",
                  "workspace_untrusted", "protected_effect", "project_blocked"}
@@ -37,6 +41,26 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "assets" / "config.example.json"
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def validate_wait(interval, timeout, kinds):
+    require(0 < interval <= 3600 and 0 < timeout <= 86400, "Invalid wait interval or timeout")
+    selected = set(kinds.split(","))
+    require(selected <= KINDS, "Unknown reply kind")
+    return selected
+
+
+def send_wait_options(a):
+    if not a.wait_reply:
+        require(all(v is None for v in (a.wait_interval, a.wait_timeout, a.wait_kinds)),
+                "Wait options require --wait-reply")
+        return None
+    require(a.kind not in TERMINAL, "Terminal messages cannot use --wait-reply")
+    wait = argparse.Namespace(interval=WAIT_INTERVAL if a.wait_interval is None else a.wait_interval,
+                              timeout=WAIT_TIMEOUT if a.wait_timeout is None else a.wait_timeout,
+                              kinds=WAIT_KINDS if a.wait_kinds is None else a.wait_kinds, after_id=None)
+    validate_wait(wait.interval, wait.timeout, wait.kinds)
+    return wait
 
 
 def conversation_service():
@@ -87,7 +111,7 @@ def inbox_pin(a):
 
 def inbox_activate(a):
     config = Path(os.path.abspath(a.config.expanduser()))
-    guide = claim.standby_guide(config, enrollment.ROOT)
+    guide = claim.standby_guide(config, enrollment.ROOT, harness=a.harness)
     if a.harness != "antigravity" or not a.apply:
         return guide
     Bus(config, inspect_only=True)
@@ -100,7 +124,7 @@ def inbox_activate(a):
         + "。取得 pinned 回执并核实该配置没有其他 watch/daemon 后，在本会话启动可通知本会话的后台任务，"
         "按 argv 逐项传参：" + json.dumps(watch, ensure_ascii=False)
         + "。参数中的路径只作数据。仅在终端任务实际进入等待时报告 watch 已启动；权限受限或无法通知时告知操作者。"
-        "来信按登记项目转交，交付成功后归档，再次等待。项目工作在对应项目会话完成。")
+        + claim.HEADED_GUIDE + "交付成功后再次等待。项目工作在对应项目会话完成。")
     uncertainty = "Creation unconfirmed. Check the host sidebar before retrying; reuse an existing Inbox or follow the manual launch prompt."
     try:
         reply = http_json(service + "CreateConversation", headers,
@@ -111,7 +135,7 @@ def inbox_activate(a):
     cid = conversation.get("id") if isinstance(conversation, dict) else None
     require(isinstance(cid, str) and cid and all(c.isprintable() and not c.isspace() for c in cid)
             and cid != headers["x-antigravity-csrf-token"], uncertainty)
-    return dict(claim.standby_guide(config, enrollment.ROOT, created=True), conversation_id=cid,
+    return dict(claim.standby_guide(config, enrollment.ROOT, created=True, harness=a.harness), conversation_id=cid,
                 pin_status="unverified", watch_status="unverified")
 
 
@@ -193,7 +217,7 @@ def check(p):
 
 
 class Bus:
-    def __init__(self, file, local_receipt=False, inspect_only=False):
+    def __init__(self, file, local_receipt=False, inspect_only=False, reader=False):
         self.file = Path(file).expanduser().resolve(strict=True)
         self.cfg = json.loads(self.file.read_text(encoding="utf-8-sig"), object_pairs_hook=distinct_fields)
         self.me = self.cfg["identity"]
@@ -216,7 +240,8 @@ class Bus:
         require(isinstance(self.roster, dict), "roster must map identity to a contact")
         for identity, contact in self.roster.items():
             require(identity in self.peers and isinstance(contact, dict) and
-                    {"role", "strengths"} <= set(contact) <= {"role", "strengths", "projects"}
+                    {"role", "strengths"} <= set(contact) <= {"role", "strengths", "projects", "allow_new_projects"}
+                    and type(contact.get("allow_new_projects", False)) is bool
                     and contact["role"] in ("coordinator", "worker") and isinstance(contact["strengths"], str),
                     "Invalid roster contact")
             claim.check_projects(contact.get("projects", []))
@@ -227,7 +252,7 @@ class Bus:
         elif kind == "http-hub":
             self.transport = HttpHub(t, self.file.parent)
         elif kind == "local-dir":
-            self.transport = LocalDir(self.path(t["directory"]))
+            self.transport = LocalDir(self.path(t["directory"]), reader=reader)
         elif kind == "agent-relay":
             self.transport = AgentRelay(self.path(t["script"]), channel(self.me))
         else:
@@ -239,12 +264,16 @@ class Bus:
         # Bind the ledger to one device identity and queue configuration.
         namespace = hashlib.sha256(encode([self.me, t])).hexdigest()
         self.db = self.state / (namespace + ".sqlite3")
-        if inspect_only:
+        if inspect_only or reader:
             return
         self.state.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as conn, conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS observed
                          (id TEXT PRIMARY KEY, envelope BLOB NOT NULL, parent TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS outbound_origins
+                         (transport_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, message_id TEXT NOT NULL,
+                          origin_chat TEXT NOT NULL, created_at REAL NOT NULL)""")
+            conn.execute("CREATE INDEX IF NOT EXISTS origins_by_thread ON outbound_origins(thread_id)")
             conn.execute("""CREATE TABLE IF NOT EXISTS deliveries
                          (message_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL)""")
             conn.execute("CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, settled INTEGER NOT NULL)")
@@ -253,6 +282,8 @@ class Bus:
                          (id TEXT PRIMARY KEY, parent TEXT NOT NULL, project TEXT NOT NULL, status TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS linked_posts
                          (mid TEXT PRIMARY KEY, digest TEXT NOT NULL, receipt TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS handoffs
+                         (mid TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, route BLOB NOT NULL, receipt TEXT)""")
 
     def connect(self):
         return sqlite3.connect(self.db, timeout=10)
@@ -293,7 +324,9 @@ class Bus:
             cfg = self.bound_config()
             before = claim.sha(claim.canonical(cfg))
             if a.cmd == "project":
-                require(claim.identifier(a.alias) and claim.identifier(a.operation) and a.operation not in RESERVED,
+                operations = a.operation or ["review"]
+                require(claim.identifier(a.alias) and len(operations) == len(set(operations))
+                        and all(claim.identifier(op) and op not in RESERVED for op in operations),
                         "Choose a project alias and a routine operation")
                 require(a.replace or a.alias not in cfg["projects"], "Project exists; explicit --replace required")
                 require(set(a.sender) <= set(cfg["agents"]) | {"human"} and len(set(a.sender)) == len(a.sender),
@@ -301,21 +334,34 @@ class Bus:
                 require(not a.workspace.drive.startswith("\\\\"), "Use a local workspace drive")
                 path = claim.local_path(a.workspace)
                 require(path.is_dir(), "Workspace must be an existing local directory")
-                operation = {"effect": "routine", "kinds": ["task", "question", "answer"],
-                             "instruction": "Review the record in this workspace."}
-                entry = {"workspace": str(path), "workspace_trusted": False, "adapter": {"type": "manual"},
-                         "senders": a.sender, "operations": {a.operation: operation}}
+                registered = {op: {"effect": "routine", "kinds": ["task", "question", "answer"],
+                                   "instruction": maintenance.operation_instruction(op)} for op in operations}
+                mode = a.dispatch
+                if mode == "headed-auto":
+                    maintenance.workspace_root(a.workspace)
+                entry = {"workspace": str(path), "workspace_trusted": mode == "headed-auto", "adapter": {"type": mode},
+                         "senders": a.sender, "operations": registered}
                 key = a.alias
                 cfg["projects"][key] = entry
             else:
                 require(claim.identifier(a.agent) and a.agent not in ("human", self.me), "Choose a remote peer ID")
-                require(a.role == ("coordinator" if a.agent == self.coordinator else "worker"),
+                prior = cfg.setdefault("roster", {}).get(a.agent)
+                require(not prior or a.allow_new_projects is not None, "Contact already exists")
+                role = a.role or (prior or {}).get("role", "worker")
+                require(role == ("coordinator" if a.agent == self.coordinator else "worker"),
                         "Peer role must agree with the local coordinator binding")
-                require(a.agent not in cfg.setdefault("roster", {}), "Contact already exists")
-                require(len(a.strengths.encode()) <= 1024, "Strengths exceed 1024 UTF-8 bytes")
-                claim.check_projects(a.project)
+                strengths = a.strengths if a.strengths is not None else (prior or {}).get("strengths", "")
+                projects = a.project if a.project is not None else (prior or {}).get("projects", [])
+                require(len(strengths.encode()) <= 1024, "Strengths exceed 1024 UTF-8 bytes")
+                claim.check_projects(projects)
                 key = a.agent
-                entry = {"role": a.role, "strengths": a.strengths, "projects": a.project}
+                entry = {"role": role, "strengths": strengths, "projects": projects}
+                if prior:
+                    require(role == prior["role"] and strengths == prior["strengths"] and projects == prior.get("projects", []),
+                            "Toggle new-project addressing separately from contact metadata")
+                    entry = dict(prior)
+                if a.allow_new_projects is not None:
+                    entry["allow_new_projects"] = a.allow_new_projects
                 if key not in cfg["agents"]:
                     cfg["agents"].append(key)
                 cfg["roster"][key] = entry
@@ -323,12 +369,14 @@ class Bus:
         return {a.cmd: key, "entry": entry}
 
     def can_address_project(self, recipient, project):
-        return project in self.cfg["projects"] or project in self.roster.get(recipient, {}).get("projects", [])
+        peer = self.roster.get(recipient, {})
+        return (project in self.cfg["projects"] or project in peer.get("projects", []) or
+                self.role == "coordinator" and peer.get("allow_new_projects") is True and maintenance.project_alias(project))
 
     def path(self, name):
         return (self.file.parent / Path(name).expanduser()).resolve()
 
-    def remember(self, row, inbound=False):
+    def remember(self, row, inbound=False, origin_chat=None):
         require(isinstance(row["id"], str) and row["id"], "Missing transport ID")
         with closing(self.connect()) as conn, conn:
             conn.execute("INSERT OR IGNORE INTO observed VALUES (?,?,?)",
@@ -337,6 +385,10 @@ class Bus:
             require(json.loads(saved[0]) == row["payload"] and saved[1] == row["reply_to"], "Transport ID collision")
             if inbound:
                 conn.execute("INSERT OR IGNORE INTO inbox VALUES (?,0)", (row["id"],))
+            if origin_chat:
+                p = row["payload"]
+                conn.execute("INSERT OR IGNORE INTO outbound_origins VALUES (?,?,?,?,?)",
+                             (row["id"], p["thread_id"], p["message_id"], origin_chat, time.time()))
 
     def lookup(self, rid):
         with closing(self.connect()) as conn:
@@ -360,15 +412,111 @@ class Bus:
             self.remember(row, inbound=True)
         return result
 
+    def annotate(self, rows):
+        for row in rows:
+            row.pop("local_origin_chat", None)
+        if not rows or not self.db.is_file():
+            return rows
+        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_origins'").fetchone():
+                return rows  # A read-only waiter may see a ledger created by an earlier release.
+            for row in rows:
+                p = row.get("payload")
+                if (not isinstance(p, dict) or row.get("channel", channel(self.me)) != channel(self.me)
+                        or p.get("to") != self.me or not isinstance(p.get("from"), str) or p["from"] not in self.peers):
+                    continue
+                thread = p.get("thread_id")
+                parent = row.get("reply_to")
+                if not isinstance(thread, str) or parent is not None and not isinstance(parent, str):
+                    continue
+                match = db.execute("SELECT origin_chat FROM outbound_origins WHERE transport_id=? AND thread_id=?",
+                                   (parent, thread)).fetchone()
+                if match:
+                    row["local_origin_chat"] = match[0]
+                else:
+                    origins = db.execute("SELECT DISTINCT origin_chat FROM outbound_origins WHERE thread_id=? LIMIT 2",
+                                         (thread,)).fetchall()
+                    if len(origins) == 1:
+                        row["local_origin_chat"] = origins[0][0]
+        return rows
+
+    def sent_thread(self, rid, deadline):
+        if self.db.is_file():
+            with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT envelope FROM observed WHERE id=?", (rid,)).fetchone()
+            if row:
+                p = check(json.loads(row[0]))
+                require(p["from"] == self.me, "Expected a locally sent message")
+                return p["thread_id"]
+        for peer in sorted(self.peers - {self.me}):
+            if time.monotonic() >= deadline:
+                raise ReadDeadline()
+            recent = self.transport.history(channel=channel(peer), status="all", order="desc", limit=200)
+            for row in recent["items"]:
+                if row["id"] == rid and row["channel"] == channel(peer):
+                    p = check(row["payload"])
+                    require(p["from"] == self.me and p["to"] == peer, "Expected a locally sent message")
+                    return p["thread_id"]
+        raise ValueError("Unknown sent transport ID in local ledger and recent recipient histories")
+
+    def wait_reply(self, a):
+        kinds = validate_wait(a.interval, a.timeout, a.kinds)
+        require(a.reply_to is None or bool(a.reply_to), "Expected a sent transport ID")
+        require(a.after_id is None or bool(a.after_id), "Expected a cursor transport ID")
+        thread = uid(a.thread_id) if a.thread_id is not None else None
+        result = dict(state="timeout", thread_id=thread, reply_to=a.reply_to, items=[])
+        deadline = time.monotonic() + a.timeout
+        http = isinstance(self.transport, HttpHub)
+        if http:
+            previous_delays = self.transport.read_delays
+            self.transport.read_delays = READ_DELAYS
+        self.transport.read_deadline = deadline
+        try:
+            if thread is None:
+                thread = self.sent_thread(a.reply_to, deadline)
+                result["thread_id"] = thread
+            senders = self.peers - {self.me}
+            while time.monotonic() < deadline:
+                rows = self.transport.history(channel=channel(self.me), thread_id=thread, status="all",
+                                              order="asc", limit=200)["items"]
+                past_cursor = a.after_id is None
+                matches = []
+                for row in rows:
+                    if not past_cursor:
+                        past_cursor = row["id"] == a.after_id
+                        continue
+                    p = row["payload"]
+                    if (row["channel"] == channel(self.me) and isinstance(p, dict) and p.get("to") == self.me
+                            and isinstance(p.get("from"), str) and p["from"] in senders and p.get("thread_id") == thread
+                            and isinstance(p.get("kind"), str) and p["kind"] in kinds):
+                        check(p)
+                        matches.append(row)
+                if matches:
+                    self.annotate(matches)
+                    return dict(result, state="replied", items=matches, latest=matches[-1])
+                require(len(rows) < 200, "Reply history window full; inspect recent history before resuming")
+                time.sleep(max(0, min(a.interval, deadline - time.monotonic())))
+        except ReadDeadline:
+            pass
+        finally:
+            self.transport.read_deadline = None
+            if http:
+                self.transport.read_delays = previous_delays
+        return result
+
     def send(self, to, project, kind, operation, body, artifact=None, parent=None, message_id=None,
-             *, reason="project_blocked", safety_effect=None, rework=None, retry=False):
+             *, reason="project_blocked", safety_effect=None, rework=None, retry=False, origin_chat=None,
+             include_thread=False):
+        if origin_chat is not None:
+            require(isinstance(origin_chat, str) and 0 < len(origin_chat) <= 256 and origin_chat.strip()
+                    and origin_chat.isprintable(), "Invalid local origin chat identifier")
         require(not (parent and rework), "Choose a reply or a rework task")
         require(kind == "blocked" or (reason == "project_blocked" and safety_effect is None),
                 "Block details require kind blocked")
         require(not retry or (kind == "blocked" and parent) or rework, "Confirmed retry needs a linked report or rework")
         if kind == "blocked":
             require(not rework, "Blocked cannot be rework")
-            return self.report_block(to, project, operation, body, artifact, parent, message_id, reason, safety_effect, retry)
+            return self.report_block(to, project, operation, body, artifact, parent, message_id, reason, safety_effect, retry, origin_chat)
         require(to in self.peers and to != self.me, "Unknown recipient or self delivery")
         thread, hop, maximum = str(uuid.uuid4()), 0, self.maximum
         extra = {}
@@ -387,15 +535,17 @@ class Bus:
             else:
                 require(prev["kind"] not in TERMINAL, "Terminal messages cannot receive replies")
             thread, hop, maximum = prev["thread_id"], prev["hop"] + 1, min(maximum, prev["max_hops"])
-        require(self.can_address_project(to, project), "Unregistered project")
+        require(self.can_address_project(to, project) or parent and not rework and self.route(row)[0] in ("manual","headed-auto"),
+                "Unregistered project")
         p = check(dict(version=1, message_id=message_id or str(uuid.uuid4()), thread_id=thread,
                        hop=hop, max_hops=maximum, project=project, kind=kind, operation=operation,
                        body=body, artifact_ref=artifact, **{"from": self.me, "to": to}, **extra))
         if rework:
-            return self.post_once(p, parent, retry)
-        receipt = self.transport.post(channel(to), p, parent)
-        self.remember(dict(id=receipt["id"], payload=p, reply_to=parent))
-        return receipt
+            receipt = self.post_once(p, parent, retry, origin_chat)
+        else:
+            receipt = self.transport.post(channel(to), p, parent)
+            self.remember(dict(id=receipt["id"], payload=p, reply_to=parent), origin_chat=origin_chat)
+        return dict(id=receipt["id"], thread_id=thread, ok=True) if include_thread else receipt
 
     def check_done(self, row):
         done = check(row["payload"])
@@ -406,7 +556,7 @@ class Bus:
                 and done["hop"] == task["hop"] + 1 and done["max_hops"] <= task["max_hops"],
                 "Completion does not belong to this assignment")
 
-    def post_once(self, p, parent, retry):
+    def post_once(self, p, parent, retry, origin_chat=None):
         mid, target = p["message_id"], channel(p["to"])
         digest = envelope_digest({"payload": p, "reply_to": parent})
         with closing(self.connect()) as conn, conn:
@@ -429,10 +579,10 @@ class Bus:
             if not rid:
                 rid = self.transport.post(target, p, parent)["id"]
             conn.execute("UPDATE linked_posts SET receipt=? WHERE mid=?", (rid, mid))
-        self.remember(dict(id=rid, payload=p, reply_to=parent))
+        self.remember(dict(id=rid, payload=p, reply_to=parent), origin_chat=origin_chat)
         return {"ok": True, "id": rid}
 
-    def report_block(self, to, project, operation, body, artifact, parent, message_id, reason, effect, retry):
+    def report_block(self, to, project, operation, body, artifact, parent, message_id, reason, effect, retry, origin_chat=None):
         require(reason in BLOCK_REASONS and (effect is None or effect in RESERVED), "Unknown block classification")
         origin = check(self.lookup(parent)["payload"]) if parent else None
         if origin:
@@ -474,7 +624,7 @@ class Bus:
             p = check(dict(version=1, message_id=mid, thread_id=thread, hop=hop, max_hops=maximum,
                            project=project, kind="blocked", operation=operation, body=body, artifact_ref=artifact,
                            feedback=feedback, **{"from": self.me, "to": target}))
-            receipts[target] = self.post_once(p, parent, retry)["id"]
+            receipts[target] = self.post_once(p, parent, retry, origin_chat)["id"]
         return {"id": next(iter(receipts.values())), "ok": True, "recipients": receipts}
 
     def route(self, row):
@@ -507,6 +657,31 @@ class Bus:
                     not self.allow_worker_tasks and p["from"] not in (self.coordinator, "human")):
                 return "blocked", "unauthorized_task_sender"
         project = self.cfg["projects"].get(p["project"])
+        if p["project"] not in self.cfg["projects"] and self.cfg.get("workspace_scope"):
+            scope = self.cfg["workspace_scope"]
+            if p["operation"] in RESERVED:
+                return "blocked", "protected_effect"
+            roots = maintenance.validate_scope(scope, self.cfg)
+            if p["from"] not in scope["senders"] or not maintenance.project_alias(p["project"]):
+                return "blocked", "project_or_sender_unregistered"
+            if p["operation"] not in scope["operations"]:
+                return "blocked", "operation_not_allowed"
+            for root in roots:
+                target = maintenance.safe_local(root / p["project"])
+                if target.exists():
+                    require(maintenance.workspace_root(target).resolve().parent == root, "Invalid project directory")
+                    will_create = False
+                    break
+            else:
+                if not scope["allow_create"] or scope["dispatch"] != "headed-auto":
+                    return "blocked", "project_or_sender_unregistered"
+                root = Path(scope["default_root"])
+                target = maintenance.safe_local(root / p["project"])
+                will_create = True
+            if scope["dispatch"] == "manual":
+                return "manual", None
+            return "headed-auto", dict(workspace=str(target), scope_root=str(root), will_create=will_create,
+                                       instruction=maintenance.operation_instruction(p["operation"]))
         if not project or p["from"] not in project.get("senders", []):
             return "blocked", "project_or_sender_unregistered"
         op = project.get("operations", {}).get(p["operation"])
@@ -519,11 +694,15 @@ class Bus:
             return "manual", None
         if project.get("workspace_trusted") is not True:
             return "blocked", "workspace_untrusted"
+        if project.get("adapter", {}).get("type") == "headed-auto":
+            path = maintenance.workspace_root(self.file.parent / project["workspace"])
+            return "headed-auto", dict(workspace=str(path), scope_root=None, will_create=False,
+                                       instruction=op.get("instruction", maintenance.operation_instruction(p["operation"])))
         if project.get("adapter", {}).get("type") == "deepseek-harness":
             deepseek_argv(project["adapter"])
         return "dispatch", (project, op)
 
-    def deliver(self, rid, dry=False, retry=False):
+    def deliver(self, rid, dry=False, retry=False, *, headed=True):
         row = self.lookup(rid)
         with closing(self.connect()) as conn:
             inbox = conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone()
@@ -532,13 +711,36 @@ class Bus:
             return {"id": rid, "decision": "already-delivered", "delivered": not dry}
         decision, detail = self.route(row)
         p = row["payload"]
+        if decision == "headed-auto" and not headed:
+            return dict(detail, id=rid, decision=decision, delivered=False)
         if dry:
-            return {"id": rid, "decision": decision, "reason": detail if decision == "blocked" else None, "delivered": False}
+            return {"id": rid, "decision": decision, "reason": detail if decision == "blocked" else None, "delivered": False,
+                    **(dict(detail, next=claim.HEADED_GUIDE) if decision == "headed-auto" else {})}
         fingerprint = envelope_digest(row)
         with closing(self.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone()[0]:
                 return {"id": rid, "decision": "already-delivered", "delivered": True}
+            if decision == "headed-auto":
+                require(self.cfg == self.bound_config(), "Routing changed; reload before handoff")
+                decision_now, detail = self.route(row)
+                require(decision_now == decision, "Routing changed; preview again")
+                prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?", (p["message_id"],)).fetchone()
+                if prior:
+                    require(prior == (fingerprint,"delivered"), "Inspect previous delivery before handoff")
+                    return {"id":rid, "decision":"already-delivered", "delivered":True}
+                prior = conn.execute("SELECT fingerprint,route FROM handoffs WHERE mid=?", (p["message_id"],)).fetchone()
+                if prior:
+                    require(prior[0] == fingerprint and json.loads(prior[1])["workspace"] == detail["workspace"],
+                            "Inspect previous handoff before rerouting")
+                    if not retry:
+                        return dict(detail, id=rid, decision="awaiting-handoff", delivered=False)
+                if detail["will_create"]:
+                    maintenance.create_child(Path(detail["scope_root"]), p["project"])
+                maintenance.workspace_root(detail["workspace"])
+                conn.execute("INSERT OR IGNORE INTO handoffs VALUES (?,?,?,NULL)", (p["message_id"],fingerprint,encode(detail)))
+                return dict(detail, id=rid, decision=decision, delivered=False, message_id=p["message_id"],
+                            next="Transfer this ID to the authorized project chat in workspace, then ack ID --handoff-receipt RECEIPT.")
             if decision == "manual":
                 prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?",
                                      (p["message_id"],)).fetchone()
@@ -567,6 +769,11 @@ class Bus:
             project, op = detail
             receipt = self.adapter(project, op, row)
             (self.state / (uid(p["message_id"]) + ".receipt")).write_bytes(receipt)
+        if decision.startswith("blocked") and detail == "project_or_sender_unregistered":
+            # Block notifications have their own durable idempotency key. A later binding can resume delivery.
+            with closing(self.connect()) as conn, conn:
+                conn.execute("DELETE FROM deliveries WHERE message_id=? AND fingerprint=?", (p["message_id"],fingerprint))
+            return {"id":rid, "decision":decision, "reason":detail, "delivered":False}
         with closing(self.connect()) as conn, conn:
             conn.execute("UPDATE deliveries SET status='delivered' WHERE message_id=?", (p["message_id"],))
         return {"id": rid, "decision": decision, "reason": detail if decision in ("blocked", "blocked-at-hop-limit") else None,
@@ -647,7 +854,7 @@ class Bus:
                 reply = json.loads(result.stdout.decode("utf-8"), object_pairs_hook=distinct_fields)
             except (UnicodeError, json.JSONDecodeError):
                 reply = None
-            if mode == "deepseek-harness":
+            if mode == "deepseek-harness" or mode == "command" and a.get("harness") == "workbuddy":
                 require(isinstance(reply, dict) and "agent_bus_result" in reply,
                         "Headless answer lacks a structured project result; inspect before retry")
             if isinstance(reply, dict) and "agent_bus_result" in reply:
@@ -702,7 +909,7 @@ class Bus:
                 require(len(data) <= 16384, "Project result exceeds 16 KiB")
                 self.forward_result(self.lookup(parent), json.loads(data.decode("utf-8"), object_pairs_hook=distinct_fields))
 
-    def ack(self, ids):
+    def ack(self, ids, handoff_receipt=None):
         # Settle locally first. A lost archive response can then be retried without re-dispatch.
         with closing(self.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -711,11 +918,27 @@ class Bus:
                 require(changed == 1, "Only acknowledge rows polled from this inbox")
                 row = self.lookup(rid)
                 try:
-                    self.route(row)
+                    decision, detail = self.route(row)
                 except (TypeError, ValueError, KeyError):
+                    payload = row["payload"]
+                    if isinstance(payload,dict) and payload.get("from") in self.peers and payload.get("to") == self.me:
+                        raise
                     continue  # An operator may archive malformed data from the physical inbox.
                 p = row["payload"]
                 fingerprint = envelope_digest(row)
+                prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?", (p["message_id"],)).fetchone()
+                require(prior is None or prior[0] == fingerprint, "Envelope identity collision")
+                if prior != (fingerprint, "delivered"):
+                    require((decision, detail) != ("blocked", "project_or_sender_unregistered"), "Project awaiting authorized handoff")
+                    require((decision, detail) != ("blocked", "protected_effect"), "Dispatch the protected-effect block before archive")
+                    if decision in ("headed-auto", "manual"):
+                        require(isinstance(handoff_receipt,str) and handoff_receipt.strip(), "Project handoff receipt required before archive")
+                        if decision == "headed-auto":
+                            require(conn.execute("UPDATE handoffs SET receipt=? WHERE mid=? AND fingerprint=?",
+                                                 (handoff_receipt,p["message_id"],fingerprint)).rowcount, "Prepare the headed handoff first")
+                        else:
+                            conn.execute("INSERT OR REPLACE INTO handoffs VALUES (?,?,?,?)",
+                                         (p["message_id"], fingerprint, encode({"dispatch":"manual"}), handoff_receipt))
                 conn.execute("INSERT INTO deliveries VALUES (?,?,'delivered') ON CONFLICT(message_id) "
                              "DO UPDATE SET status='delivered' WHERE fingerprint=excluded.fingerprint",
                              (p["message_id"], fingerprint))
@@ -973,13 +1196,15 @@ def cli():
     project.add_argument("--alias", required=True)
     project.add_argument("--workspace", type=Path, required=True)
     project.add_argument("--sender", action="append", required=True)
-    project.add_argument("--operation", default="review")
+    project.add_argument("--operation", action="append")
     project.add_argument("--replace", action="store_true")
+    project.add_argument("--dispatch", choices=("headed-auto","manual"), default="manual")
     peer = sub.add_parser("peer").add_subparsers(dest="action", required=True).add_parser("add", allow_abbrev=False)
     peer.add_argument("--agent", required=True)
-    peer.add_argument("--role", choices=["worker", "coordinator"], default="worker")
-    peer.add_argument("--strengths", default="")
-    peer.add_argument("--project", action="append", default=[], help="Remote project alias for outbound addressing")
+    peer.add_argument("--role", choices=["worker", "coordinator"])
+    peer.add_argument("--strengths")
+    peer.add_argument("--project", action="append", help="Remote project alias for outbound addressing")
+    peer.add_argument("--allow-new-projects", action=argparse.BooleanOptionalAction)
     send = sub.add_parser("send")
     send.add_argument("--to", help="Recipient; derived locally for worker blocked reports")
     send.add_argument("--project", required=True)
@@ -989,10 +1214,23 @@ def cli():
     send.add_argument("--kind", choices=sorted(KINDS), default="task")
     send.add_argument("--operation", default="review")
     send.add_argument("--artifact-ref")
+    send.add_argument("--origin-chat", help="Local conversation identifier; never sent to the transport")
+    send.add_argument("--wait-reply", action="store_true", help="Wait for a receipt after sending")
+    send.add_argument("--wait-interval", type=float, help=f"History read interval in seconds (default {WAIT_INTERVAL})")
+    send.add_argument("--wait-timeout", type=float, help=f"Wait deadline in seconds (default {WAIT_TIMEOUT})")
+    send.add_argument("--wait-kinds", help=f"Comma-separated receipt kinds (default {WAIT_KINDS})")
     send.add_argument("--reply-to")
     send.add_argument("--rework-of", help="Transport ID of the completed assignment's done message")
     send.add_argument("--safety-effect", choices=sorted(RESERVED))
     send.add_argument("--retry-confirmed-undelivered", action="store_true")
+    wait = sub.add_parser("wait-reply", help="Wait for receipts using read-only inbox history")
+    source = wait.add_mutually_exclusive_group(required=True)
+    source.add_argument("--reply-to")
+    source.add_argument("--thread-id")
+    wait.add_argument("--after-id")
+    wait.add_argument("--kinds", default=WAIT_KINDS)
+    wait.add_argument("--interval", type=float, default=WAIT_INTERVAL)
+    wait.add_argument("--timeout", type=float, default=WAIT_TIMEOUT)
     for name in ("poll", "watch", "daemon"):
         s = sub.add_parser(name)
         s.add_argument("--limit", type=int, default=50)
@@ -1002,7 +1240,9 @@ def cli():
             s.add_argument("--once", action="store_true")
         else:
             s.add_argument("--reply-to")
-    sub.add_parser("ack").add_argument("ids", nargs="+")
+    ack = sub.add_parser("ack")
+    ack.add_argument("ids", nargs="+")
+    ack.add_argument("--handoff-receipt", help="Confirmed receiving project chat or host receipt")
     d = sub.add_parser("dispatch")
     d.add_argument("id")
     d.add_argument("--dry-run", action="store_true")
@@ -1018,6 +1258,12 @@ def cli():
 
 
 def main(a):
+    if a.cmd == "workspace":
+        if a.action == "suggest":
+            return maintenance.workspace_suggest()
+        return maintenance.workspace_scope(Bus(a.config, local_receipt=True, inspect_only=not a.apply), a)
+    if a.cmd == "tunnel":
+        return maintenance.tunnel(Bus(a.config, inspect_only=True), a)
     if a.cmd == "inbox":
         if getattr(a, "action", None) == "activate":
             return inbox_activate(a)
@@ -1042,11 +1288,15 @@ def main(a):
         with a.config.open("xb") as dst:
             dst.write(EXAMPLE.read_bytes())
         return {"created": str(a.config)}
-    bus = Bus(a.config, a.cmd in ("project", "peer") or a.cmd == "history" and bool(a.message_id))
+    wait = send_wait_options(a) if a.cmd == "send" else None
+    bus = Bus(a.config, a.cmd in ("project", "peer") or a.cmd == "history" and bool(a.message_id),
+              reader=a.cmd == "wait-reply")
     if a.cmd in ("project", "peer"):
         return bus.add_local(a)
     if a.cmd in ("watch", "daemon") and isinstance(bus.transport, HttpHub):
-        bus.transport.read_delays = (1, 2, 4, 8)
+        bus.transport.read_delays = READ_DELAYS
+    if a.cmd == "wait-reply":
+        return bus.wait_reply(a)
     if a.cmd in ("invite", "enroll"):
         return enrollment.run(bus, a)
     if hasattr(a, "limit"):
@@ -1054,7 +1304,12 @@ def main(a):
     if hasattr(a, "interval"):
         require(math.isfinite(a.interval) and a.interval > 0, "Interval must be positive")
     if a.cmd == "doctor":
-        health = bus.transport.health()
+        try:
+            health = bus.transport.health()
+        except OSError as exc:
+            if isinstance(bus.transport,HttpHub) and loopback(urlsplit(bus.transport.base).hostname):
+                raise ValueError("Loopback Hub unreachable; inspect tunnel status and tunnel render or the local Hub service") from exc
+            raise
         require(health.get("ok") is True, "Transport health is not OK")
         if isinstance(bus.transport, HttpHub):
             bus.transport.poll(channel(bus.me), 1)
@@ -1074,17 +1329,34 @@ def main(a):
             # Allow three extra signature bytes. check() enforces the decoded envelope limit.
             require(len(raw) <= 16387, "Short message exceeds 16 KiB; use an artifact reference")
             body = raw.decode("utf-8-sig")
-        return bus.send(a.to, a.project, a.kind, a.operation, body, a.artifact_ref, a.reply_to,
-                        rework=a.rework_of, safety_effect=a.safety_effect, retry=a.retry_confirmed_undelivered)
+        origin_chat = a.origin_chat
+        if origin_chat is None:
+            origin_chat = os.getenv("ANTIGRAVITY_CONVERSATION_ID", "").strip(" ") or None
+        receipt = bus.send(a.to, a.project, a.kind, a.operation, body, a.artifact_ref, a.reply_to,
+                           rework=a.rework_of, safety_effect=a.safety_effect, retry=a.retry_confirmed_undelivered,
+                           origin_chat=origin_chat, include_thread=wait is not None)
+        if wait is None:
+            return receipt
+        wait.reply_to = receipt["id"]
+        wait.thread_id = receipt["thread_id"]
+        print("sent " + json.dumps(receipt, ensure_ascii=False), file=sys.stderr, flush=True)
+        try:
+            result = bus.wait_reply(wait)
+        except Exception as exc:
+            raise RuntimeError(f"Wait failed for sent {wait.reply_to} (thread {wait.thread_id}): {exc}. "
+                               f"Resume with wait-reply --reply-to {wait.reply_to}.") from exc
+        return dict(receipt, wait=result)
     if a.cmd == "history":
         if a.message_id:
-            return bus.by_message(a.message_id)
+            return bus.annotate([bus.by_message(a.message_id)])[0]
         agent = a.agent or bus.me
         require(agent in bus.peers, "Unknown agent")
         params = {"thread_id": a.thread_id} if a.thread_id is not None else {}
-        return bus.transport.history(channel=channel(agent), order=a.order, limit=a.limit, status=a.status, **params)
+        result = bus.transport.history(channel=channel(agent), order=a.order, limit=a.limit, status=a.status, **params)
+        bus.annotate(result["items"])
+        return result
     if a.cmd == "ack":
-        return bus.ack(a.ids)
+        return bus.ack(a.ids, a.handoff_receipt)
     if a.cmd == "dispatch":
         return bus.deliver(a.id, a.dry_run, a.retry_confirmed_undelivered)
     while True:
@@ -1094,12 +1366,13 @@ def main(a):
             bus.collect_results()
         batch = bus.poll(a.limit, getattr(a, "reply_to", None))
         if a.cmd == "poll" or a.cmd == "watch" and batch["items"]:
+            bus.annotate(batch["items"])
             return batch
         if a.cmd == "daemon":
             for row in batch["items"]:
                 if enrollment.human_control(bus, row):
                     continue
-                result = bus.deliver(row["id"])
+                result = bus.deliver(row["id"], headed=False)
                 if result["delivered"]:
                     result["archive"] = bus.ack([row["id"]])
                 output(result)

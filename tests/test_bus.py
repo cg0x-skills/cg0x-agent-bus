@@ -124,6 +124,169 @@ class Fixture(unittest.TestCase):
         self.b = self.configure("reviewer")
 
 
+class WorkspaceTests(Fixture):
+    def scope(self, *extra, apply=False, config=None):
+        args = ["workspace","scope","--add-root",str(self.root),"--default-root",str(self.root),
+                "--dispatch","headed-auto","--allow-create","on",*extra]
+        return run_cli(config or self.b.file, *args, "--apply" if apply else "--dry-run")
+
+    def test_suggestions_are_read_only_and_local(self):
+        home = self.root / "private-home"
+        projects = home / "projects"
+        for name in ("one","two"):
+            (projects / name).mkdir(parents=True)
+        with patch.object(Path,"home",return_value=home), patch.object(Path,"cwd",return_value=home):
+            choices = maintenance.workspace_suggest()["options"]
+            self.assertEqual([x["path"] for x in choices], [str(projects),str(home/"agent-bus-workspaces"),None])
+            self.assertFalse((home/"agent-bus-workspaces").exists())
+            for path in (home, Path(home.anchor),home/".ssh",home/".config", home/"projects"/".."):
+                with self.assertRaises(ValueError):
+                    maintenance.workspace_root(path, missing=True)
+        self.assertEqual(run_cli(self.root/"absent.json","workspace","suggest").returncode,0)
+
+    def test_grant_preview_backup_and_refusals(self):
+        original = self.b.file.read_bytes()
+        self.assertEqual(self.scope().returncode,0)
+        self.assertEqual(self.b.file.read_bytes(),original)
+        for extra in (["--default-root",str(self.root/"other")],["--operation","external-send"],
+                      ["--sender","unknown"],["--add-root",str(self.root/".ssh")]):
+            self.assertNotEqual(self.scope(*extra,apply=True).returncode,0)
+        self.assertEqual(self.b.file.read_bytes(),original)
+        result = self.scope(apply=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(Path(json.loads(result.stdout)["backup"]).read_bytes(),original)
+        self.assertEqual(json.loads(self.scope(apply=True).stdout)["state"],"unchanged")
+        out = run_cli(self.b.file,"workspace","scope","--remove-root",str(self.root),"--allow-create","off","--apply")
+        self.assertEqual(json.loads(out.stdout)["workspace_scope"]["roots"],[])
+
+    def test_scope_routing_and_host_receipts(self):
+        self.assertEqual(self.scope(apply=True).returncode,0)
+        for setting in ("--allow-new-projects","--no-allow-new-projects","--allow-new-projects"):
+            out = run_cli(self.a.file,"peer","add","--agent","reviewer",setting)
+            self.assertEqual(out.returncode,0,out.stderr)
+            self.a = bus.Bus(self.a.file)
+            self.assertEqual(self.a.can_address_project("reviewer","fresh"),setting=="--allow-new-projects")
+        self.b = bus.Bus(self.b.file)
+        self.assertEqual(self.b.deliver(self.task(),dry=True)["decision"],"manual")
+        for exists in (False,True):
+            alias = "existing" if exists else "fresh"
+            target = self.root / alias
+            if exists:
+                target.mkdir()
+            rid = self.task(project=alias)
+            preview = self.b.deliver(rid,dry=True)
+            self.assertEqual((preview["decision"],preview["will_create"],preview["scope_root"],preview["workspace"]),
+                             ("headed-auto",not exists,str(self.root),str(target)))
+            self.assertEqual(target.exists(),exists)
+            self.assertFalse(self.b.deliver(rid)["delivered"])
+            self.assertTrue(target.is_dir())
+            self.assertEqual(self.b.deliver(rid)["decision"],"awaiting-handoff")
+            with self.assertRaises(ValueError):
+                self.b.ack([rid])
+            self.b.send("planner",alias,"done","review","reviewed",parent=rid)
+            self.assertEqual(self.b.ack([rid], "project-chat")["acked"],1)
+            self.assertTrue(self.b.deliver(rid)["delivered"])
+
+    def test_explicit_headed_and_manual_hold(self):
+        rid = self.task()
+        with self.assertRaisesRegex(ValueError,"handoff"):
+            self.b.ack([rid])
+        out = run_cli(self.b.file,"project","add","--alias","example","--workspace",str(self.root),
+                      "--sender","planner","--dispatch","headed-auto","--replace")
+        self.assertEqual(out.returncode,0,out.stderr)
+        self.b = bus.Bus(self.b.file)
+        preview = self.b.deliver(rid,dry=True)
+        self.assertEqual((preview["workspace"],preview["scope_root"],preview["decision"]),(str(self.root),None,"headed-auto"))
+        with self.assertRaisesRegex(ValueError,"Prepare"):
+            self.b.ack([rid],"premature")
+
+    def test_scope_rejects_unsafe_alias_links_and_unregistered_senders(self):
+        self.assertEqual(self.scope(apply=True).returncode,0)
+        self.b = bus.Bus(self.b.file)
+        row = self.b.lookup(self.task())
+        for name in ("../bad","a/b","CON","LPT1","..","bad:"):
+            row["payload"]["project"] = name
+            self.assertEqual(self.b.route(row)[0],"blocked")
+        row["payload"].update(project="fresh",operation="credentials")
+        self.assertEqual(self.b.route(row),("blocked","protected_effect"))
+        row["payload"].update(operation="review", **{"from":"human"})
+        self.assertEqual(self.b.route(row)[0],"blocked")
+        rid = self.a.transport.post(bus.channel(self.b.me),row["payload"],None)["id"]
+        self.b.poll()
+        for _ in range(2):
+            self.assertFalse(self.b.deliver(rid)["delivered"])
+        with self.assertRaises(ValueError):
+            self.b.ack([rid],"unregistered")
+        self.assertFalse((self.root/"fresh").exists())
+        row["payload"].update(project="linked", **{"from":"planner"})
+        link = self.root/"linked"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe","/d","/c","mklink","/J",str(link),str(self.root/"mail")],capture_output=True,check=True)
+        else:
+            link.symlink_to(self.root/"mail",target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.b.route(row)
+        with self.assertRaises(ValueError):
+            maintenance.workspace_root(link)
+
+    def test_host_waiting_and_ssh_handoff(self):
+        for name in ("codex","antigravity","workbuddy","deepseek-harness","zcode","kimi","generic","manual"):
+            guide = claim.standby_guide(self.b.file, ROOT, harness=name)
+            expected = {"codex":"yield_time_ms","antigravity":"退出通知唤醒"}.get(name,"手动 poll")
+            self.assertIn(expected,guide["launch_prompt"])
+            self.assertIn("workspace suggest",guide["original_chat"])
+        prompt = enrollment.handoff("http://localhost:56000","code","id","pin","master","proof",{"mode":"embedded"},
+                                    enrollment.audited_files()).partition("~~~python")[0]
+        self.assertIn("--ssh-host",prompt)
+
+    def test_tunnel_templates_and_port_diagnostics(self):
+        with self.service(self.token) as url, patch.dict(os.environ,HUB_TOKEN=self.token):
+            self.base["transport"] = {"type":"http-hub","url":url}
+            cfg = self.configure("reviewer").file
+            ok = run_cli(cfg,"tunnel","status")
+            self.assertTrue(json.loads(ok.stdout)["healthy"])
+            self.assertNotIn(self.token,ok.stdout)
+        down = json.loads(run_cli(cfg,"tunnel","status").stdout)
+        self.assertFalse(down["listening"])
+        self.assertIn("tunnel render",down["diagnostic"])
+        with patch.dict(os.environ,HUB_TOKEN=self.token):
+            self.assertIn("tunnel status",run_cli(cfg,"doctor").stderr)
+        for platform, marker in (("macos","KeepAlive"),("linux","Restart=always"),("windows","Start-Sleep")):
+            r = run_cli(cfg,"tunnel","render","--ssh-host","station","--platform",platform,"--interface","eth0")
+            doc = json.loads(r.stdout)
+            self.assertIn(marker,doc["template"])
+            self.assertIn("StrictHostKeyChecking=yes",doc["argv"])
+            self.assertEqual(doc["argv"][-1],"station")
+            if platform == "windows":
+                self.assertIn("Get-NetIPAddress",doc["command"])
+                self.assertIn("-b",doc["argv"])
+                self.assertNotIn("-B",doc["argv"])
+            else:
+                self.assertIn("-B",doc["argv"])
+        for field, value in (("ssh-host","-oTest"),("ssh-host","a;b"),("ssh-key","-oTest"),("interface","a b"),
+                             ("ssh-port","0"),("local-port","65536"),("remote-port","-1")):
+            self.assertNotEqual(run_cli(cfg,"tunnel","render","--ssh-host","station","--"+field+"="+value).returncode,0)
+
+    def test_claim_ssh_reuse_cleanup_and_failure(self):
+        a = argparse.Namespace(ssh_host="station",ssh_key=None,ssh_port=22,remote_port=56000,interface=None,
+                               hub_url="http://localhost:56000")
+        with patch.object(claim,"listening",return_value=True), patch.object(claim.subprocess,"Popen") as start, patch.object(claim,"claim_connected",return_value={}):
+            self.assertEqual(claim.claim(a)["tunnel"],"reused")
+            start.assert_not_called()
+        for fail in (False,True):
+            with patch.object(claim,"listening",side_effect=[False,True]), patch.object(claim.subprocess,"Popen") as start, patch.object(claim,"claim_connected",return_value={}) as connect:
+                start.return_value.poll.return_value = None
+                if fail:
+                    connect.side_effect = ValueError("claim refused")
+                    with self.assertRaisesRegex(ValueError,"claim refused"):
+                        claim.claim(a)
+                else:
+                    self.assertEqual(claim.claim(a)["tunnel"],"temporary")
+                self.assertFalse(start.call_args.kwargs["shell"])
+                start.return_value.terminate.assert_called_once()
+                start.return_value.wait.assert_called_once()
+
+
 class OperatorTests(Fixture):
     def test_isolated_entrypoint_help_and_doctor(self):
         (self.root / "enrollment.py").write_text("raise AssertionError('unexpected cwd import')", encoding="utf-8")
@@ -335,13 +498,327 @@ exit $LASTEXITCODE
         self.assertIn("web", updated["projects"])
 
 
+class ReceiptWaitTests(Fixture):
+    send_wait = ("send", "--to", "reviewer", "--project", "example", "--body", "review")
+
+    def test_send_wait_streams_receipt_and_returns_archived_http_reply(self):
+        srv = hub_server.server(self.root / "sample", self.token, 0)
+        allow_read = threading.Event()
+        history = srv.store.history
+        def ordered_history(**kwargs):
+            if kwargs.get("channel") == bus.channel("planner"):
+                if not allow_read.wait(15):
+                    raise ValueError("Missing archive from test inbox")
+            return history(**kwargs)
+        srv.store.history = ordered_history
+        server_thread = threading.Thread(target=srv.serve_forever)
+        server_thread.start()
+        self.addCleanup(server_thread.join)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.base["transport"] = {"type":"http-hub", "url":"http://" + srv.server_address[0] + ":" + str(srv.server_port)}
+        with patch.dict(os.environ, HUB_TOKEN=self.token):
+            self.a, self.b = self.configure("planner"), self.configure("reviewer")
+            argv = [sys.executable, "-B", "-X", "utf8", str(ROOT/"scripts/bus.py"), "--config", str(self.a.file),
+                    *self.send_wait, "--wait-reply", "--wait-timeout", "20", "--origin-chat", "source-chat"]
+            with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    with ThreadPoolExecutor(1) as reader:
+                        first = reader.submit(child.stderr.readline)
+                        try:
+                            line = first.result(timeout=10).decode("utf8")
+                        except TimeoutError:
+                            child.kill()
+                            raise
+                    self.assertTrue(line.startswith("sent "), line)
+                    sent = json.loads(line[5:])
+                    self.assertIsNone(child.poll())
+                    task = self.b.poll()["items"][0]
+                    self.assertEqual(sent, dict(id=task["id"],thread_id=task["payload"]["thread_id"],ok=True))
+                    self.assertNotIn("source-chat",json.dumps(task))
+                    with closing(self.a.connect()) as db:
+                        self.assertEqual(db.execute("SELECT origin_chat FROM outbound_origins WHERE transport_id=?",
+                                                    (sent["id"],)).fetchone(), ("source-chat",))
+                    rid = self.b.send("planner","example","done","review","reviewed",parent=sent["id"])["id"]
+                    self.a.poll()
+                    self.assertEqual(self.a.ack([rid])["acked"],1)
+                    allow_read.set()
+                    out,err = child.communicate(timeout=10)
+                    self.assertEqual((child.returncode,err,len(out.splitlines())),(0,b"",1))
+                    merged = json.loads(out)
+                    wait = merged.pop("wait")
+                    self.assertEqual(merged,sent)
+                    self.assertEqual((wait["state"],wait["reply_to"],wait["thread_id"]),("replied",sent["id"],sent["thread_id"]))
+                    item = wait["latest"]
+                    self.assertEqual((item["id"],item["status"],item["local_origin_chat"]),(rid,"acked","source-chat"))
+                finally:
+                    allow_read.set()
+                    if child.poll() is None:
+                        child.kill()
+
+    def test_send_wait_local_timeout_and_ordinary_receipt(self):
+        plain = run_cli(self.a.file,*self.send_wait)
+        self.assertEqual(plain.returncode,0,plain.stderr)
+        self.assertEqual(plain.stderr,"")
+        self.assertEqual(set(json.loads(plain.stdout)),{"id","ok"})
+        proc = run_cli(self.a.file,*self.send_wait,"--wait-reply","--wait-timeout",".05","--wait-kinds","answer")
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result.pop("wait"),dict(state="timeout",thread_id=result["thread_id"],reply_to=result["id"],items=[]))
+        self.assertEqual(len(proc.stderr.splitlines()),1)
+        self.assertTrue(proc.stderr.startswith("sent "))
+        self.assertEqual(json.loads(proc.stderr[5:]),result)
+        self.assertEqual(len(self.b.poll()["items"]),2)
+
+    def test_send_wait_rejects_invalid_options_before_post(self):
+        cases = [["--wait-reply","--kind",kind] for kind in ("ack","done","fyi","blocked")]
+        for flag,value in (("--wait-interval","5"),("--wait-timeout","3600"),("--wait-kinds","done,blocked,answer")):
+            cases.append([flag,value])
+        for flag,value in (("--wait-interval","0"),("--wait-interval","nan"),("--wait-timeout","-1"),
+                           ("--wait-timeout","86401"),("--wait-kinds","done,unknown"),("--wait-kinds","")):
+            cases.append(["--wait-reply",flag,value])
+        for options in cases:
+            proc = run_cli(self.a.file,*self.send_wait,*options)
+            self.assertNotEqual(proc.returncode,0,options)
+            self.assertEqual(proc.stdout,"")
+            self.assertNotIn("sent {",proc.stderr)
+        self.assertEqual(self.a.transport.history(status="all")["items"],[])
+        with closing(self.a.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM observed").fetchone()[0],0)
+
+    def test_send_wait_reports_ids_after_http_error(self):
+        srv = hub_server.server(self.root/"sample",self.token,0)
+        post = srv.store.post
+        def post_then_revoke(*args):
+            receipt = post(*args)
+            srv.token = secrets.token_urlsafe()
+            return receipt
+        srv.store.post = post_then_revoke
+        thread = threading.Thread(target=srv.serve_forever)
+        thread.start()
+        try:
+            self.base["transport"] = {"type":"http-hub","url":"http://" + srv.server_address[0] + ":" + str(srv.server_port)}
+            with patch.dict(os.environ,HUB_TOKEN=self.token):
+                self.a = self.configure("planner")
+                proc = run_cli(self.a.file,*self.send_wait,"--wait-reply")
+            self.assertNotEqual(proc.returncode,0)
+            self.assertEqual(proc.stdout,"")
+            first,last = proc.stderr.splitlines()
+            self.assertTrue(first.startswith("sent "))
+            sent = json.loads(first[5:])
+            msg = json.loads(last)["error"]
+            for value in ("401",sent["thread_id"],"wait-reply --reply-to " + sent["id"]):
+                self.assertIn(value,msg)
+            self.assertEqual([row["id"] for row in srv.store.history()["items"]],[sent["id"]])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join()
+
+    def test_send_wait_http_transient_reads_do_not_repeat_post(self):
+        self.base["transport"] = {"type":"http-hub","url":"http://localhost"}
+        with patch.dict(os.environ,HUB_TOKEN=self.token):
+            a = self.configure("planner")
+        requests = []
+        def exchange(url, headers, body=None):
+            requests.append(body)
+            if body is not None:
+                return {"id":"request", "ok":True}
+            if len(requests) <= 5:
+                raise TimeoutError()
+            p = dict(requests[0]["payload"],kind="answer",body="ok",hop=1,message_id=str(uuid.uuid4()),
+                     **{"from":"reviewer","to":"planner"})
+            return {"items":[dict(id="reply",reply_to="request",channel=bus.channel(a.me),payload=p)]}
+        with patch.object(sys,"argv",["bus","--config",str(a.file),*self.send_wait,"--wait-reply"]), \
+             patch.object(sys,"stderr",io.StringIO()), patch.object(bus,"Bus",return_value=a), \
+             patch.object(a.transport,"exchange",side_effect=exchange), patch.object(time,"sleep") as sleep:
+            result = bus.main(bus.cli())
+        self.assertEqual(result["wait"]["latest"]["id"],"reply")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list],[1,2,4,8])
+        self.assertEqual([v is None for v in requests],[False,True,True,True,True,True])
+
+    def test_send_wait_relay_immutable_reply(self):
+        a = self.a
+        a.transport = transports.AgentRelay(__file__,bus.channel(a.me))
+        requests = []
+        sent = {}
+        reply_id = str(uuid.uuid4())
+        def relay(*args):
+            requests.append(args[0])
+            if args[0] == "put":
+                sent.update(json.loads(Path(args[2]).read_bytes())["payload"])
+                return {"id":sent["message_id"]}
+            if args[0] == "list":
+                return [dict(kind="note",parent=reply_id,created=2),dict(kind="work",id=reply_id,created=1)]
+            self.assertEqual(args,("read",reply_id))
+            reply = dict(sent,kind="done",body="complete",hop=1,message_id=reply_id,**{"from":"reviewer","to":"planner"})
+            return dict(payload=reply,reply_to=sent["message_id"])
+        with patch.object(sys,"argv",["bus","--config",str(a.file),*self.send_wait,"--wait-reply"]), \
+             patch.object(sys,"stderr",io.StringIO()), patch.object(bus,"Bus",return_value=a), \
+             patch.object(a.transport,"run",side_effect=relay):
+            result = bus.main(bus.cli())
+        self.assertEqual(requests,["put","list","read"])
+        self.assertEqual((result["id"],result["wait"]["latest"]["status"]),(sent["message_id"],"acked"))
+
+    def invoke(self, *args):
+        result = run_cli(self.a.file, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_source_chat_wait_and_resume_after_inbox_archive(self):
+        with patch.dict(os.environ, ANTIGRAVITY_CONVERSATION_ID="env-chat"):
+            send = ("send", "--to", "reviewer", "--project", "example", "--body", "review")
+            other = self.invoke(*send)["id"]
+            task = self.invoke(*send, "--origin-chat", "chosen-chat")["id"]
+        with closing(self.a.connect()) as db:
+            self.assertEqual(dict(db.execute("SELECT transport_id,origin_chat FROM outbound_origins")),
+                             {task:"chosen-chat", other:"env-chat"})
+        self.b.poll()
+        source = self.b.lookup(task)["payload"]
+        self.assertNotIn("chosen-chat", json.dumps(source))
+        blocked = self.b.send("planner","example","blocked","review","approval",parent=task)["id"]
+        wait = ("wait-reply","--reply-to",task,"--timeout","1")
+        for command in (("poll",), ("watch",), ("history",), ("history","--message-id",
+                        self.b.lookup(blocked)["payload"]["message_id"]), wait):
+            result = self.invoke(*command)
+            item = result.get("items",[result])[0]
+            self.assertEqual((item["id"], item["local_origin_chat"]), (blocked,"chosen-chat"))
+            self.assertNotIn("local_origin_chat", item["payload"])
+        self.a.ack([blocked])
+        self.assertEqual(self.invoke(*wait)["latest"]["status"], "acked")
+        done = self.b.send("planner","example","done","review","finished",parent=task)["id"]
+        result = self.invoke(*wait,"--after-id",blocked)
+        self.assertEqual([r["id"] for r in result["items"]],[done])
+        self.assertEqual(self.a.transport.poll(bus.channel(self.a.me),50)["items"][0]["id"], done)
+        self.assertEqual(result["latest"]["local_origin_chat"], "chosen-chat")
+        raw = self.a.transport.history(channel=bus.channel(self.a.me))
+        self.assertNotIn("chosen-chat", json.dumps(raw))
+        # Distinct local threads of conversation can issue tasks on one Bus thread.
+        with closing(self.a.connect()) as db, db:
+            db.execute("UPDATE outbound_origins SET thread_id=? WHERE transport_id=?", (source["thread_id"],other))
+        item = self.a.annotate(raw["items"])[0]
+        self.assertEqual(item["local_origin_chat"], "chosen-chat")
+        item["reply_to"] = None
+        self.assertNotIn("local_origin_chat",self.a.annotate([item])[0])
+
+    def test_wait_selectors_cursor_timeout_and_read_only_fresh_config(self):
+        task = self.task()
+        source = self.b.lookup(task)["payload"]
+        channel = bus.channel(self.a.me)
+        self.a.transport.post(channel,dict(source, to=self.a.me, kind="done"),task)
+        answer = self.b.send("planner","example","answer","review","result",parent=task)["id"]
+        by_thread = ("wait-reply","--thread-id",source["thread_id"],"--timeout",".1")
+        self.assertEqual(self.invoke(*by_thread)["latest"]["id"],answer)
+        for opts in (("--kinds","done"),("--after-id","unseen")):
+            result = self.invoke(*by_thread,*opts)
+            self.assertEqual(result,dict(state="timeout",thread_id=source["thread_id"],reply_to=None,items=[]))
+        for opts in (("--reply-to", task),("--interval","nan"),("--kinds","invalid")):
+            self.assertNotEqual(run_cli(self.a.file,*by_thread,*opts).returncode,0)
+        new = dict(self.a.cfg, state_dir="fresh-state")
+        self.a.file.write_bytes(transports.encode(new))
+        self.assertEqual(self.invoke("wait-reply","--reply-to",task,"--timeout","1")["latest"]["id"],answer)
+        self.assertNotEqual(run_cli(self.a.file,"wait-reply","--reply-to","missing").returncode,0)
+        new["transport"]["directory"]="fresh-mail"
+        self.a.file.write_bytes(transports.encode(new))
+        self.assertEqual(self.invoke(*by_thread)["state"], "timeout")
+        self.assertFalse((self.root/"fresh-state").exists())
+        self.assertFalse((self.root/"fresh-mail").exists())
+
+    def test_http_wait_archived_and_invalid_origin_before_post(self):
+        with self.service(self.token) as url, patch.dict(os.environ,HUB_TOKEN=self.token):
+            self.base["transport"] = {"type":"http-hub","url":url}
+            self.a,self.b = self.configure("planner"),self.configure("reviewer")
+            with self.assertRaises(ValueError):
+                self.a.send("reviewer","example","task","review","read",origin_chat="bad\nchat")
+            self.assertEqual(self.b.poll()["items"],[])
+            task = self.task(origin_chat="local-chat")
+            done = self.b.send("planner","example","done","review","reviewed",parent=task)["id"]
+            self.a.poll()
+            self.a.ack([done])
+            item = self.invoke("wait-reply","--reply-to",task)["latest"]
+            self.assertEqual((item["id"],item["status"],item["local_origin_chat"]),(done,"acked","local-chat"))
+
+    def test_wait_retries_get_only(self):
+        task = self.task()
+        thread = self.a.lookup(task)["payload"]["thread_id"]
+        self.b.send("planner","example","answer","review","result",parent=task)
+        result = self.a.transport.history(channel=bus.channel(self.a.me))
+        self.base["transport"] = {"type":"http-hub","url":"http://localhost"}
+        with patch.dict(os.environ,HUB_TOKEN=self.token):
+            a = self.configure("planner")
+            argv = ["bus","--config",str(a.file),"wait-reply","--thread-id",thread]
+            with patch.object(sys,"argv",argv):
+                args = bus.cli()
+            with patch.object(transports.HttpHub,"exchange",side_effect=[TimeoutError()]*4+[result]), patch("time.sleep") as sleep:
+                self.assertEqual(bus.main(args)["state"],"replied")
+                self.assertEqual([c.args[0] for c in sleep.call_args_list],[1,2,4,8])
+            with patch.object(transports.HttpHub,"exchange",side_effect=TimeoutError()), patch("time.sleep") as sleep:
+                with self.assertRaises(RuntimeError):
+                    bus.main(args)
+                self.assertEqual(sleep.call_count,4)
+            for code in (401,403,503):
+                with patch.object(transports.HttpHub,"exchange",side_effect=RuntimeError("HTTP " + str(code))), patch("time.sleep") as sleep:
+                    with self.assertRaisesRegex(RuntimeError,str(code)):
+                        bus.main(args)
+                    sleep.assert_not_called()
+
+    def test_relay_wait_uses_only_list_and_read(self):
+        task = self.task()
+        done = self.b.send("planner","example","done","review","ok",parent=task)["id"]
+        p = self.b.lookup(done)["payload"]
+        self.a.transport = transports.AgentRelay(__file__,bus.channel(self.a.me))
+        rows = [dict(kind="note",parent=done,created=2),dict(kind="work",id=done,created=1)]
+        calls = [rows,dict(payload=p,reply_to=task)]
+        args = argparse.Namespace(interval=5,timeout=1,kinds="done",reply_to=task,thread_id=None,after_id=None)
+        with patch.object(self.a.transport,"run",side_effect=calls) as run:
+            item = self.a.wait_reply(args)["latest"]
+        self.assertEqual((item["id"],item["status"]),(done,"acked"))
+        self.assertEqual([call.args[0] for call in run.call_args_list],["list","read"])
+
+    def test_full_window_and_read_only_legacy_ledger(self):
+        task = self.task()
+        thread = self.a.lookup(task)["payload"]["thread_id"]
+        with closing(self.a.connect()) as db, db:
+            db.execute("DROP TABLE outbound_origins")
+        rid = self.b.send("planner","example","answer","review","checked",parent=task)["id"]
+        result = self.invoke("wait-reply","--reply-to",task)
+        self.assertEqual(result["latest"]["id"],rid)
+        self.assertNotIn("local_origin_chat",result["latest"])
+        with closing(self.a.connect()) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='outbound_origins'").fetchone())
+        rows = [dict(result["latest"],id=str(i)) for i in range(200)]
+        args = argparse.Namespace(interval=5,timeout=1,kinds="done",reply_to=None,thread_id=thread,after_id="199")
+        with patch.object(self.a.transport,"history",return_value={"items":rows}), patch.object(self.a.transport,"ack") as ack:
+            with self.assertRaisesRegex(ValueError,"window full"):
+                self.a.wait_reply(args)
+            ack.assert_not_called()
+
+    def test_operation_grants_and_standby(self):
+        project = ("project","add","--alias","web","--workspace",str(self.root),"--sender","planner")
+        self.invoke(*project,"--operation","review","--operation","implement")
+        ops = json.loads(self.a.file.read_bytes())["projects"]["web"]["operations"]
+        self.assertIn("read-only",ops["review"]["instruction"])
+        self.assertIn("migration scripts",ops["implement"]["instruction"])
+        scope = ("workspace","scope","--add-root",str(self.root))
+        self.assertEqual(set(self.invoke(*scope,"--dry-run")["workspace_scope"]["operations"]),set(ops))
+        self.invoke(*scope,"--operation","review","--apply")
+        self.assertEqual(set(self.invoke(*scope,"--dry-run")["workspace_scope"]["operations"]),{"review"})
+        for op in bus.RESERVED:
+            self.assertNotEqual(run_cli(self.a.file,*scope,"--operation",op,"--apply").returncode,0)
+            self.assertNotEqual(run_cli(self.a.file,*project,"--replace","--operation",op).returncode,0)
+        guide = claim.standby_guide(self.a.file,ROOT,harness="deepseek-harness")
+        self.assertEqual(guide["watch_argv"],[])
+        for word in ("job_output","10 分钟","token","禁止","手动 poll","OS daemon"):
+            self.assertIn(word,guide["launch_prompt"])
+
+
 class ProtocolTests(Fixture):
     def test_local_archive_persistence_utf8_and_history(self):
         rid = self.task(artifact=str(uuid.uuid4()))
         item = self.b.poll()["items"][0]
         self.assertEqual(item["id"], rid)
         self.assertEqual(item["payload"]["body"], "一封完整的信")
-        self.assertEqual(self.b.ack([rid]), {"deleted": 0, "acked": 1})
+        self.assertEqual(self.b.ack([rid], "project accepted"), {"deleted": 0, "acked": 1})
         reloaded = bus.Bus(self.b.file)
         self.assertEqual(reloaded.poll()["items"], [])
         self.assertEqual(reloaded.ack([rid])["acked"], 0)
@@ -497,7 +974,7 @@ class ProtocolTests(Fixture):
     def test_manual_receipt_survives_adapter_change_and_duplicate(self):
         rid = self.task()
         p = self.b.lookup(rid)["payload"]
-        self.b.ack([rid])
+        self.b.ack([rid], "project accepted")
         duplicate = self.a.transport.post("bus:reviewer", p, None)["id"]
         self.b.poll()
         self.assertEqual(self.b.deliver(duplicate)["decision"], "already-delivered")
@@ -767,7 +1244,7 @@ class AdapterTests(Fixture):
             auth = self.a.transport.headers
             self.assertTrue(self.b.transport.health()["ok"])
             rid = self.task()
-            self.assertEqual(self.b.ack([rid]), {"deleted": 0, "acked": 1})
+            self.assertEqual(self.b.ack([rid], "project accepted"), {"deleted": 0, "acked": 1})
             self.assertEqual(self.b.ack([rid])["acked"], 0)
             mid = self.b.lookup(rid)["payload"]["thread_id"]
             h = self.b.transport.history(channel="bus:reviewer", thread_id=mid, status="acked")["items"]
@@ -837,7 +1314,7 @@ class AdapterTests(Fixture):
                 else:
                     self.assertEqual(result, {"processed": 1})
                     self.assertEqual(json.loads(stdout.getvalue())["archive"], {"acked": 1})
-                    deliver.assert_called_once_with(row["id"])
+                    deliver.assert_called_once_with(row["id"], headed=False)
                     ack.assert_called_once_with([row["id"]])
 
     def test_reader_backoff_exhaustion_and_immediate_errors(self):
@@ -871,7 +1348,7 @@ class AdapterTests(Fixture):
                               side_effect=TimeoutError() if stage == "deliver" else None) as deliver, \
                  patch.object(receiver, "ack", side_effect=receiver.transport.ack) as ack, self.assertRaises(TimeoutError):
                 bus.main(args)
-            deliver.assert_called_once_with(row["id"])
+            deliver.assert_called_once_with(row["id"], headed=False)
             self.assertEqual(ack.call_count, int(stage == "ack"))
             self.assertEqual(wire.call_count, 1 + ack.call_count)
             sleep.assert_not_called()
@@ -981,18 +1458,18 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "SKILL.md": "b76b115185ea4a74d3eb7fd9e600afe3644d417de148318044cb9bc7c8984a75",
+    "SKILL.md": "b0b152d42a4dd332719bd5e6efa9be60869731560066fc9326ec8017c1cb180c",
     "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "2c5d70471512704da03a5a0187a9b5631a6d71ae70dc3c9129d680e37a042c33",
-    "references/harness-adapters.md": "d81d52579ee4ffe79c137a736673348fce44ccbe58fa1a0d23b6f9b05baac078",
-    "scripts/bus.py": "f4f6bd66b31ec4b0690231180ad750e58053f0fb89c621aee37e7da6f9a2893b",
-    "scripts/transports.py": "bff58f44dd28009cc1fabe4971fa2fb612ad188cf04e061be94d8d2e59b99f04",
-    "scripts/claim.py": "40fd4c82c41b58928d1b530daf8263c12e5780632e20320f5b9a7fa9434284bd",
-    "scripts/enrollment.py": "067ef239c050c546ce5aaa4e9fcb898a24729f75a80aadcb0fe96006713502cf",
-    "scripts/maintenance.py": "0ec5673c916e7916914622b1dc39018bcc9c0180e880ec003c54d37700f3a35a"
+    "references/protocol.md": "87f5960f486de7e4f95a4cb61b10b11686703d768c2f1f5335de3b6a65fb0df3",
+    "references/harness-adapters.md": "9e73e7a1445246335da1b0b73d8f719799ca7ebc30f7e0438305bab2a58f5ede",
+    "scripts/bus.py": "c478baf826b0193018759c0787a00adc793152626880b59265ca51423b902a19",
+    "scripts/transports.py": "3c0c169f3a415d77f9866c6455c62d26b1737a15ff24dd71c68c81264fa2d62a",
+    "scripts/claim.py": "6c2192f938c3a4ee1c0c10eef8349df49852a270bd836294e3df892253fea1f8",
+    "scripts/enrollment.py": "79188c0d969c8ce71e3ec75f9d77b75ee11cace654e1387c4b9c2d7ac8fe7eab",
+    "scripts/maintenance.py": "4480bcbfe70b30c037b054598f3db514991969302631515d99060c33a7b3145b"
 }
-SELF_SEAL = "bb1a158aa8ce7099a5eae1509c4ac8058bc382ef40349beb87d710beff08a61b"
+SELF_SEAL = "125233527ceaece9ac2ce372c24d88e94ceb6f2b1c89033610836f3ce717dd6f"
 
 
 def fingerprint(path, is_self=False):
@@ -1715,7 +2192,7 @@ class MaintenanceTests(Fixture):
             self.base["transport"] = dict(type="http-hub", url=url, token_env="HUB_TOKEN")
             self.a, self.b = self.configure("planner"), self.configure("reviewer")
             rid = self.task()
-            self.b.ack([rid])
+            self.b.ack([rid], "project accepted")
             inv, argv, _ = EnrollmentTests.invite(self)
             args = EnrollmentTests.args(self, argv, "candidate", "worker", "--apply")
             claim.claim(args)

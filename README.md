@@ -24,7 +24,26 @@ macOS 或 Linux 上可将 `python` 换成 `python3`。也可让支持技能的�
 - **同机多宿主**默认使用共享目录 `local-dir`。无需配置服务器、端口或密钥。建站时选定身份、角色和可接单的项目别名。
 - **跨设备**选择可信 HTTPS Hub，或在受管设备间使用已授权的隧道。将密钥保存在每台设备的私有文件中，并用 `transport.token_file` 引用它。操作员从私密渠道传递入网信息。
 - **点名预批**适合已知 Worker。Master 开启预批策略，为指定身份签发一次性邀请并等待。Worker 先预览，在操作者已明确授权时一次执行安装和等待接通。双方显示 `connected` 表示完成了往返验证。[入网命令与恢复](references/protocol.md#blind-enrollment)
-- **接通后**在原聊天确认创建独立可见的 **📮 Agent Bus Inbox**、置顶并运行 `watch`。可从回执分别核对创建、置顶、开始等待三个动作。Worker 在登记项目中处理任务，用来信传输 ID 关联 `done` 或 `blocked`。[收件箱与回报流程](SKILL.md)
+- **使用 SSH 隧道时**，让远端 Hub 监听回环地址，先核对 SSH 主机身份，再用 `tunnel status` 检查本地转发。`tunnel render` 生成适合本机平台的常驻模板，供操作员审阅。Worker 可在认领时通过 `invite claim --ssh-host HOST` 指定已知主机并使用本机选择的密钥；长期守信前需要可持续使用的转发。[隧道与入网](references/protocol.md)
+- **接通后**，Antigravity 可使用能在命令退出时唤醒聊天的后台 `watch`；Codex Desktop 需让独立 Inbox 聊天保持阻塞等待。创建、置顶、启动均由操作员确认，并分别核对回执。Worker 在登记项目中工作，等待本地人工决定前先向 Master 报 `blocked`，完成后用同一个原任务 ID 报 `done`。[收件箱与回报流程](SKILL.md)
+
+## 登记可接单的工作区
+
+安装收尾运行 `workspace suggest` 查看本机候选目录。在 `workspace scope` 中选择允许访问的根目录、发件人和操作，先加 `--dry-run` 查看，再用 `--apply` 保存。新作用域默认提供只读评审 `review` 和常规开发 `implement`；已有授权保留原设置。只需要评审时显式选 `--operation review`。修改凭据、删除数据、公开外发等动作仍由人类单独决定。[工作区权限](references/protocol.md)
+
+## 在派单聊天里等回执
+
+Master 用一次命令发单并等待。把示例中的配置、收件人和项目换成已登记的值。
+
+```sh
+python -I -B -X utf8 scripts/bus.py --config CONFIG send --to reviewer --project example --operation review --body "核对项目说明" --wait-reply
+```
+
+发送成功时，stderr 立即给出传输 ID 和线程 ID。进程随后只读查询历史，Inbox 已归档的回执也能读到。默认每 5 秒查询一次，等待期间无需模型轮询；宿主是否自动唤醒取决于它的退出通知或阻塞等待能力。收到回执或超时后，stdout 输出一份 JSON。若收到 `blocked`，处理完阻塞后可从该回执继续等待，无需重发任务。
+
+```sh
+python -I -B -X utf8 scripts/bus.py --config CONFIG wait-reply --reply-to TASK_ID --after-id BLOCKED_ID
+```
 
 ## 宿主怎么选
 
@@ -33,7 +52,7 @@ macOS 或 Linux 上可将 `python` 换成 `python3`。也可让支持技能的�
 | 宿主参数 | 已核对的能力与安装入口 |
 | --- | --- |
 | `workbuddy` | 已查 Windows 桌面版附带的 CLI 缺少依赖。可单独安装腾讯 CodeBuddy Code，再验收无头派单。[安装与登录](https://cloud.tencent.com/document/product/1831/137000) |
-| `deepseek-harness` | 已查 Windows 桌面版的原生启动器和 headless 帮助会初始化 profile。项目级自动派单还需实际往返与归档回执。[官方安装](https://github.com/deepseek-ai/deepseek-harness) |
+| `deepseek-harness` | 桌面版 0.2.1.0 按需手动 `poll`。循环 `job_output` 约每 10 分钟会唤醒模型，不能用作常驻 Inbox。配好 `DEEPSEEK_API_KEY` 并验收适配器后，可使用 OS 后台 `daemon`。[官方安装](https://github.com/deepseek-ai/deepseek-harness) |
 | `zcode` | 已核实桌面技能导入。独立无头接口尚待确认，使用 Inbox 人工转交。[桌面安装](https://zcode.z.ai/en/docs/install) |
 | `kimi` | 已查 Kimi Work 的工具用于幻灯片和群聊。独立的 Kimi Code CLI 提供非交互提示词和流式输出，需单独配置项目桥接。[CLI 安装](https://www.kimi.com/en/help/kimi-code/preparation) |
 
