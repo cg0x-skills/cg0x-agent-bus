@@ -1,6 +1,7 @@
 """Local, operator-confirmed maintenance. No command connects to a remote machine."""
 import argparse
 from contextlib import closing, contextmanager, ExitStack
+import ctypes
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab",
     "328afeca3a787a0cf7d116443c5af0eadbdbf22b5626c49080fd1c7b9dadb666",
     "1e3f78997e14a10d56bae2a13bda3ee2a5cf4a24b2239031412709fd73091939",
     "ee85d98968eaba00df03fe237ce4b5d15cdf4bc66ab679ec8407727bd57e493b",
@@ -37,6 +39,39 @@ PREVIOUS_TREES = {
 
 def stamp():
     return str(time.time_ns()) + "-" + uuid.uuid4().hex
+
+
+def check_darwin_mount(path):
+    """Check the local flag in Darwin's 64-bit BSD statfs result."""
+    error = "Choose a local filesystem"
+    need(ctypes.sizeof(ctypes.c_void_p) == 8, error)
+    probe = path
+    try:
+        while True:
+            try:
+                probe.stat()
+                break
+            except FileNotFoundError:
+                need(probe != probe.parent, error)
+                probe = probe.parent
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        statfs = getattr(libc, "statfs$INODE64", None)
+        if statfs is None:
+            # The unsuffixed Intel symbol uses a different layout.
+            need(os.uname().machine == "arm64", error)
+            statfs = libc.statfs
+        statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+        statfs.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(2168)
+        need(statfs(os.fsencode(probe), buf) == 0, error)
+    except (OSError, AttributeError) as exc:
+        raise ValueError(error) from exc
+    flags = int.from_bytes(buf[64:68], sys.byteorder)
+    fs_type, nul_type, _ = buf[72:88].partition(b"\0")
+    mount, nul_mount, _ = buf[88:1112].partition(b"\0")
+    # Firmlinks can expose the same mount under a different visible path.
+    need(flags & 0x1000 and fs_type and nul_type and all(32 <= c <= 126 for c in fs_type)
+         and nul_mount and mount.startswith(b"/"), error)
 
 
 def workspace_root(raw, *, missing=False):
@@ -66,8 +101,7 @@ def workspace_root(raw, *, missing=False):
                            "vfat","exfat","ntfs","ntfs3","ramfs","hfsplus","jfs","reiserfs","ubifs"}
             need(mounts and max(mounts,key=lambda item:item[0])[1] in local_types, "Choose a verified local filesystem")
         elif sys.platform == "darwin":
-            flags = os.statvfs(path if path.exists() else path.parent).f_flag
-            need(flags & getattr(os, "ST_LOCAL", 0x1000), "Choose a local filesystem")
+            check_darwin_mount(path)
     need(not any(path == base or base in path.parents for base in protected), "System directories cannot be authorized")
     need(path.is_dir() or missing and not path.exists() and path.parent.is_dir() and os.access(path.parent, os.W_OK | os.X_OK),
          "Workspace root must be a local directory with an existing writable parent")

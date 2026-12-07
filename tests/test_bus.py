@@ -13,7 +13,7 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import secrets
 import shutil
 import socket
@@ -125,6 +125,61 @@ class Fixture(unittest.TestCase):
 
 
 class WorkspaceTests(Fixture):
+    @staticmethod
+    def darwin_buffer(flags=0x1000, fs_type=b"apfs", mount=b"/System/Volumes/Data"):
+        data = bytearray(2168)
+        data[64:68] = flags.to_bytes(4, sys.byteorder)
+        data[72:72+len(fs_type)] = fs_type
+        data[88:88+len(mount)] = mount
+        return bytes(data)
+
+    def probe_darwin(self, path, data, *, machine="arm64", rc=0, inode64=False):
+        calls = []
+        def statfs(name, buf):
+            self.assertEqual(ctypes.sizeof(buf), len(data))
+            ctypes.memmove(buf, data, len(data))
+            calls.append(name)
+            return rc
+        libc = argparse.Namespace()
+        setattr(libc, "statfs$INODE64" if inode64 else "statfs", statfs)
+        with patch.object(ctypes,"CDLL",return_value=libc) as load, \
+             patch.object(os,"uname",create=True,return_value=argparse.Namespace(machine=machine)):
+            maintenance.check_darwin_mount(path)
+        load.assert_called_once_with("/usr/lib/libSystem.B.dylib", use_errno=True)
+        self.assertEqual(statfs.argtypes, [ctypes.c_char_p, ctypes.c_void_p])
+        self.assertIs(statfs.restype, ctypes.c_int)
+        return calls
+
+    def test_darwin_statfs_firmlink_and_native_symbols(self):
+        visible = PurePosixPath("/") / "Users" / "example" / "projects"
+        for machine, suffixed in (("arm64",False), ("x86_64",True)):
+            with patch.object(PurePosixPath,"stat",create=True,return_value=None):
+                calls = self.probe_darwin(visible, self.darwin_buffer(), machine=machine, inode64=suffixed)
+            self.assertEqual(calls, [os.fsencode(visible)])
+        missing = self.root / "new" / "nested"
+        self.assertEqual(self.probe_darwin(missing,self.darwin_buffer()), [os.fsencode(self.root)])
+
+    def test_darwin_statfs_rejects_remote_and_malformed_results(self):
+        for data in (self.darwin_buffer(0,b"smbfs",b"/Volumes/Share"), self.darwin_buffer(fs_type=b""),
+                     self.darwin_buffer(fs_type=b"ap\xffs"), self.darwin_buffer(fs_type=b"x"*16),
+                     self.darwin_buffer(mount=b"relative"), self.darwin_buffer(mount=b"/"*1024)):
+            with self.assertRaisesRegex(ValueError,"Choose a local filesystem"):
+                self.probe_darwin(self.root, data)
+        with self.assertRaisesRegex(ValueError,"Choose a local filesystem"):
+            self.probe_darwin(self.root, self.darwin_buffer(),rc=-1)
+        with self.assertRaisesRegex(ValueError,"Choose a local filesystem"):
+            self.probe_darwin(self.root,self.darwin_buffer(),machine="x86_64")
+        with patch.object(ctypes,"CDLL",side_effect=OSError), self.assertRaisesRegex(ValueError,"Choose a local filesystem"):
+            maintenance.check_darwin_mount(self.root)
+
+    def test_darwin_workspace_root_checks_mount(self):
+        with patch.object(maintenance,"os",wraps=os) as host, patch.object(sys,"platform","darwin"), \
+             patch.object(maintenance,"check_darwin_mount",side_effect=ValueError("Choose a local filesystem")) as probe:
+            host.name = "posix"
+            with self.assertRaisesRegex(ValueError,"Choose a local filesystem"):
+                maintenance.workspace_root(self.root)
+            probe.assert_called_once_with(self.root)
+
     def scope(self, *extra, apply=False, config=None):
         args = ["workspace","scope","--add-root",str(self.root),"--default-root",str(self.root),
                 "--dispatch","headed-auto","--allow-create","on",*extra]
@@ -1467,9 +1522,9 @@ AUDITED = {
     "scripts/transports.py": "3c0c169f3a415d77f9866c6455c62d26b1737a15ff24dd71c68c81264fa2d62a",
     "scripts/claim.py": "6c2192f938c3a4ee1c0c10eef8349df49852a270bd836294e3df892253fea1f8",
     "scripts/enrollment.py": "79188c0d969c8ce71e3ec75f9d77b75ee11cace654e1387c4b9c2d7ac8fe7eab",
-    "scripts/maintenance.py": "4480bcbfe70b30c037b054598f3db514991969302631515d99060c33a7b3145b"
+    "scripts/maintenance.py": "c71b59aab6ded243cd53dbedc3971a88a3f858ceefef05bf1bfa66539ab08e9c"
 }
-SELF_SEAL = "125233527ceaece9ac2ce372c24d88e94ceb6f2b1c89033610836f3ce717dd6f"
+SELF_SEAL = "7a9eb96802287560d6e858f93ce07b48fa8f74e15383ac7edb839e5e64719d81"
 
 
 def fingerprint(path, is_self=False):
@@ -2150,6 +2205,40 @@ $claimArgs = $request.argv
 
 
 class MaintenanceTests(Fixture):
+    def test_v32_upgrade_compatibility(self):
+        # The release suite supplies the exact previous ZIP as an offline test fixture.
+        digest = "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab"
+        self.assertIn(digest, maintenance.PREVIOUS_TREES)
+        previous = os.environ.get("AGENT_BUS_TEST_V32_ZIP")
+        if previous:
+            raw = Path(previous).read_bytes()
+            self.assertEqual(claim.sha(raw),"865b26e184e00a50dd78ec94bd70f02f28b490b80693b5d28a5cf723967d858a")
+            old = claim.archive_files(raw)
+            self.assertEqual(maintenance.tree_digest(old),digest)
+            current = enrollment.audited_files()
+            target = self.root / "skills" / "cg0x-agent-bus"
+            for name, data in old.items():
+                path = target / name
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes(data)
+            cfg = self.b.file.read_bytes()
+            archive = self.root / "candidate.zip"
+            archive.write_bytes(enrollment.pack(current))
+            args = ("skill","upgrade","--package-file",str(archive),"--expected-sha256",claim.sha(archive.read_bytes()),
+                    "--install-root",str(target.parent))
+            def upgrade(action):
+                result = run_cli(self.b.file,*args,action)
+                self.assertEqual(result.returncode,0,result.stderr)
+                return json.loads(result.stdout)
+            self.assertEqual(upgrade("--dry-run")["state"],"preview")
+            self.assertEqual(maintenance.tree(target),old)
+            self.assertFalse((self.root/".cg0x-agent-bus-backups").exists())
+            applied = upgrade("--apply")
+            self.assertEqual(maintenance.tree(Path(applied["backup"])),old)
+            self.assertEqual(maintenance.tree(target),current)
+            self.assertEqual(upgrade("--apply")["state"],"unchanged")
+            self.assertEqual(self.b.file.read_bytes(),cfg)
+
     def call(self, *args, ok=True):
         proc = run_cli(self.a.file, *map(str, args), timeout=25)
         self.assertNotIn(self.token, proc.stdout + proc.stderr)
