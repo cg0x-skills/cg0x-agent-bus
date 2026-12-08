@@ -786,11 +786,19 @@ class Bus:
                     "Invalid reply lineage")
         return p
 
-    def route(self, row):
+    def route(self, row, *, target_project=None, create_project=False, preview=False):
+        override = target_project is not None or create_project
+        require(not (target_project is not None and create_project), "Choose an existing target or explicit creation")
         try:
             p = self.validate_incoming(row)
         except (KeyError, TypeError, ValueError) as exc:
             raise InvalidIncoming(str(exc)) from exc
+        alias = p["project"]
+        scope = self.cfg.get("workspace_scope")
+        if override:
+            require(scope and alias not in self.cfg["projects"] and p["kind"] not in TERMINAL,
+                    "Routing overrides require an unbound, scoped project request")
+            require(not create_project or alias != GENERAL_PROJECT, "Cannot create _general with --create-project")
         if p["kind"] in TERMINAL:
             return "notice", None
         if p["kind"] == "task":
@@ -798,48 +806,18 @@ class Bus:
                     not self.allow_worker_tasks and p["from"] not in (self.coordinator, "human")):
                 return "blocked", "unauthorized_task_sender"
         project = self.cfg["projects"].get(p["project"])
-        if p["project"] == GENERAL_PROJECT and GENERAL_PROJECT not in self.cfg["projects"]:
-            scope = self.cfg.get("workspace_scope")
-            if scope is not None:
-                maintenance.validate_scope(scope, self.cfg)
-            if p["from"] not in (scope["senders"] if scope else (self.coordinator, "human")):
+        if project is None and (scope is not None or alias == GENERAL_PROJECT):
+            roots = maintenance.validate_scope(scope, self.cfg) if scope is not None else []
+            if p["from"] not in (scope["senders"] if scope else (self.coordinator, "human")) or not maintenance.project_alias(alias):
                 return "blocked", "project_or_sender_unregistered"
             if p["operation"] in RESERVED:
                 return "blocked", "protected_effect"
             if p["operation"] not in (scope["operations"] if scope else ("review", "implement")):
                 return "blocked", "operation_not_allowed"
-            root = maintenance.workspace_root(Path.home() / "agent-bus-workspaces", missing=True)
-            target = maintenance.safe_local(root / GENERAL_PROJECT)
-            if target.exists():
-                maintenance.workspace_root(target)
-            mode = scope["dispatch"] if scope else "headed-auto"
-            return mode, dict(workspace=str(target), scope_root=str(root), will_create=not target.exists(),
-                              dispatch=mode, instruction=maintenance.operation_instruction(p["operation"]))
-        if p["project"] not in self.cfg["projects"] and self.cfg.get("workspace_scope"):
-            scope = self.cfg["workspace_scope"]
-            if p["operation"] in RESERVED:
-                return "blocked", "protected_effect"
-            roots = maintenance.validate_scope(scope, self.cfg)
-            if p["from"] not in scope["senders"] or not maintenance.project_alias(p["project"]):
-                return "blocked", "project_or_sender_unregistered"
-            if p["operation"] not in scope["operations"]:
-                return "blocked", "operation_not_allowed"
-            for root in roots:
-                target = maintenance.safe_local(root / p["project"])
-                if target.exists():
-                    require(maintenance.workspace_root(target).resolve().parent == root, "Invalid project directory")
-                    will_create = False
-                    break
-            else:
-                if not scope["allow_create"] or scope["dispatch"] != "headed-auto":
-                    return "blocked", "project_or_sender_unregistered"
-                root = Path(scope["default_root"])
-                target = maintenance.safe_local(root / p["project"])
-                will_create = True
-            if scope["dispatch"] == "manual":
-                return "manual", None
-            return "headed-auto", dict(workspace=str(target), scope_root=str(root), will_create=will_create,
-                                       instruction=maintenance.operation_instruction(p["operation"]))
+            return self.scoped_route(row, roots, scope, target_project, create_project, preview)
+        return self.registered_route(project, p)
+
+    def registered_route(self, project, p):
         if not project or p["from"] not in project.get("senders", []):
             return "blocked", "project_or_sender_unregistered"
         op = project.get("operations", {}).get(p["operation"])
@@ -860,7 +838,75 @@ class Bus:
             deepseek_argv(project["adapter"])
         return "dispatch", (project, op)
 
-    def deliver(self, rid, dry=False, retry=False, *, headed=True):
+    def scoped_route(self, row, roots, scope, target_project, create_project, preview):
+        p = row["payload"]
+        alias = p["project"]
+        mode = scope["dispatch"] if scope else "headed-auto"
+        detail = dict(dispatch=mode, instruction=maintenance.operation_instruction(p["operation"]))
+        registered = self.cfg["projects"]
+        bindings = {key: (self.file.parent / v["workspace"]).resolve() for key, v in registered.items()}
+        with closing(self.connect()) as db:
+            prior = db.execute("SELECT fingerprint,route FROM handoffs WHERE mid=?", (p["message_id"],)).fetchone()
+        saved = {}
+        if prior:
+            require(prior[0] == envelope_digest(row), "Envelope identity collision")
+            require(not create_project, "Inspect previous project handoff before creation")
+            saved = json.loads(prior[1])
+            previous = saved.get("matched_project")
+            if previous is not None:
+                require(not create_project and target_project in (None, previous), "Inspect previous project handoff")
+                target_project = previous
+        general = alias == GENERAL_PROJECT
+        path = None
+        if not general and saved.get("matched_project") is None:
+            for root in roots:
+                path = maintenance.scoped_child(root, alias)
+                if path:
+                    require(not create_project and target_project is None, "Exact project exists; use its normal route")
+                    break
+        if target_project is not None:
+            require(maintenance.project_alias(target_project), "Invalid target project alias")
+            matches = [maintenance.scoped_child(root, target_project) for root in roots]
+            matches = [child for child in matches if child is not None]
+            require(len(matches) == 1, "Choose a unique existing authorized project")
+            path = matches[0]
+            require(bindings.get(target_project, path) == path, "Alias belongs to a different registered directory")
+            detail["matched_project"] = target_project
+        elif general:
+            root = maintenance.workspace_root(Path.home() / "agent-bus-workspaces", missing=True)
+            path = maintenance.safe_local(root / GENERAL_PROJECT)
+            if path.exists():
+                maintenance.workspace_root(path)
+            if preview and scope:
+                detail["workspace_candidates"], detail["candidate_count"] = maintenance.workspace_candidates(roots)
+        elif create_project:
+            require(scope["allow_create"] and mode == "headed-auto", "Project creation is disabled")
+            path = maintenance.safe_local(Path(scope["default_root"]) / alias)
+            require(not path.exists() and path not in bindings.values(), "Creation requires an unused project path")
+        elif path is None:
+            choices, count = maintenance.workspace_candidates(roots)
+            return "match-project", dict(requested_project=alias, candidates=choices, candidate_count=count,
+                                         allow_create=scope["allow_create"], default_root=scope["default_root"],
+                                         next=claim.MATCH_GUIDE)
+        owners = [key for key, workspace in bindings.items() if workspace == path]
+        if owners:
+            require(len(owners) == 1, "Multiple bindings own this directory; use an explicit project")
+            binding = registered[owners[0]]
+            bound_mode, _ = self.registered_route(binding, p)
+            require(bound_mode in ("manual", "headed-auto"), "Use the registered project's authorized route")
+            if bound_mode == "manual":
+                mode = "manual"
+            detail.update(dispatch=mode, instruction=binding["operations"][p["operation"]].get(
+                "instruction", maintenance.operation_instruction(p["operation"])))
+        if saved.get("workspace"):
+            require(saved["workspace"] == str(path), "Inspect previous handoff before rerouting")
+        will_create = create_project or (general and target_project is None and not path.exists())
+        if not will_create:
+            maintenance.workspace_root(path)
+        detail.update(workspace=str(path), scope_root=str(path.parent), will_create=will_create)
+        return mode, detail
+
+    def deliver(self, rid, dry=False, retry=False, *, headed=True, target_project=None, create_project=False):
         row = self.lookup(rid)
         with closing(self.connect()) as conn:
             inbox = conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone()
@@ -870,8 +916,11 @@ class Bus:
                 if conn.execute("SELECT 1 FROM discarded WHERE id=?", (rid,)).fetchone():
                     return {"id": rid, "decision": "discarded", "delivered": False}
             return {"id": rid, "decision": "already-delivered", "delivered": not dry}
-        decision, detail = self.route(row)
+        options = dict(target_project=target_project, create_project=create_project)
+        decision, detail = self.route(row, preview=dry, **options)
         p = row["payload"]
+        if decision == "match-project":
+            return dict(detail, id=rid, decision=decision, delivered=False)
         if decision == "headed-auto" and not headed:
             return dict(detail, id=rid, decision=decision, delivered=False)
         if dry:
@@ -885,10 +934,10 @@ class Bus:
                 if conn.execute("SELECT 1 FROM discarded WHERE id=?", (rid,)).fetchone():
                     return {"id": rid, "decision": "discarded", "delivered": False}
                 return {"id": rid, "decision": "already-delivered", "delivered": True}
-            if decision == "headed-auto":
+            if decision == "headed-auto" or decision == "manual" and detail and "matched_project" in detail:
                 require(self.cfg == self.bound_config(), "Routing changed; reload before handoff")
-                decision_now, detail = self.route(row)
-                require(decision_now == decision, "Routing changed; preview again")
+                decision_now, checked = self.route(row, **options)
+                require(decision_now == decision and checked == detail, "Routing changed; preview again")
                 prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?", (p["message_id"],)).fetchone()
                 if prior:
                     require(prior == (fingerprint,"delivered"), "Inspect previous delivery before handoff")
@@ -903,7 +952,10 @@ class Bus:
                     root = maintenance.workspace_root(detail["scope_root"], missing=True)
                     if not root.exists():
                         maintenance.ensure_workspace_child(root.parent, root.name)
-                    maintenance.ensure_workspace_child(root, p["project"])
+                    if create_project:
+                        maintenance.create_child(root, p["project"])
+                    else:
+                        maintenance.ensure_workspace_child(root, p["project"])
                 maintenance.workspace_root(detail["workspace"])
                 conn.execute("INSERT OR IGNORE INTO handoffs VALUES (?,?,?,NULL)", (p["message_id"],fingerprint,encode(detail)))
                 return dict(detail, id=rid, decision=decision, delivered=False, message_id=p["message_id"],
@@ -1102,11 +1154,12 @@ class Bus:
                 prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?", (p["message_id"],)).fetchone()
                 require(prior is None or prior[0] == fingerprint, "Envelope identity collision")
                 if prior != (fingerprint, "delivered"):
+                    require(decision != "match-project", "Resolve the project before acknowledging handoff")
                     require((decision, detail) != ("blocked", "project_or_sender_unregistered"), "Project awaiting authorized handoff")
                     require((decision, detail) != ("blocked", "protected_effect"), "Dispatch the protected-effect block before archive")
                     if decision in ("headed-auto", "manual"):
                         require(isinstance(handoff_receipt,str) and handoff_receipt.strip(), "Project handoff receipt required before archive")
-                        if decision == "headed-auto":
+                        if decision == "headed-auto" or detail and "matched_project" in detail:
                             require(conn.execute("UPDATE handoffs SET receipt=? WHERE mid=? AND fingerprint=?",
                                                  (handoff_receipt,p["message_id"],fingerprint)).rowcount, "Prepare the headed handoff first")
                         else:
@@ -1433,6 +1486,9 @@ def cli():
     ack.add_argument("--handoff-receipt", help="Confirmed receiving project chat or host receipt")
     d = sub.add_parser("dispatch")
     d.add_argument("id")
+    selection = d.add_mutually_exclusive_group()
+    selection.add_argument("--target-project", metavar="ALIAS", help="Select an existing direct child of a permitted root")
+    selection.add_argument("--create-project", action="store_true", help="Explicitly create the requested new project")
     d.add_argument("--dry-run", action="store_true")
     d.add_argument("--retry-confirmed-undelivered", action="store_true")
     h = sub.add_parser("history")
@@ -1559,7 +1615,7 @@ def main(a):
             return bus.retry_held(a.id)
         return bus.discard([a.id], a.reason, held_only=True)
     if a.cmd == "dispatch":
-        return bus.deliver(a.id, a.dry_run, a.retry_confirmed_undelivered)
+        return bus.deliver(a.id, a.dry_run, a.retry_confirmed_undelivered, target_project=a.target_project, create_project=a.create_project)
     last_window_warning = None
     while True:
         if a.cmd == "daemon":

@@ -31,6 +31,8 @@ macOS 或 Linux 上可将 `python` 换成 `python3`。也可让支持技能的�
 
 安装收尾运行 `workspace suggest` 查看本机候选目录。在 `workspace scope` 中选择允许访问的根目录、发件人和操作，先加 `--dry-run` 查看，再用 `--apply` 保存。新作用域默认提供只读评审 `review` 和常规开发 `implement`；已有授权保留原设置。只需要评审时显式选 `--operation review`。修改凭据、删除数据、公开外发等动作仍由人类单独决定。[工作区权限](references/protocol.md)
 
+精确命中本机项目时，Inbox 直接转交。项目名有出入时，`dispatch ID --dry-run` 会列出授权根目录下的候选。结合项目名和正文能确定唯一目标时，用 `dispatch ID --target-project ALIAS` 转投已有工程；仍有歧义时暂存，并向负责人回报可共享的候选别名。只有任务明确要求新建且本机允许时，才用 `dispatch ID --create-project` 建目录。项目聊天回执省略 `--project` 即可继承原信项目。
+
 ## 暂存与通用任务
 
 Inbox 暂时无法转交时，用 `park ID --reason 原因` 暂存并继续监听。`held list` 查看原因，`held retry ID` 让信件重新参与派发。操作员确认丢弃后，可用 `held discard ID` 归档。HTTP Hub 的待处理队列有读取窗口，极端积压的诊断和恢复方法见[协议](references/protocol.md#local-holds-and-general-tasks)。

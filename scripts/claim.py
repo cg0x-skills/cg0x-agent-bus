@@ -378,7 +378,10 @@ SCOPE_GUIDE = ("安装收尾或首次接单前运行 workspace suggest，结合�
                "操作者选定后按确认的根目录、发件人和常规操作执行 workspace scope ... --apply。"
                "选一个存放项目的根目录，后续任务会自动落到里面的对应工程；不选也没关系，我会在 <默认路径> 建个默认工作区兜底。 Master 为新 Worker 默认开启新项目寻址。")
 
-HEADED_GUIDE = ("先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
+MATCH_GUIDE = ("结合原信项目名和正文，唯一明确匹配才用 dispatch ID --target-project ALIAS。"
+               "仅在任务明确要求新建项目且本机授权时用 dispatch ID --create-project。"
+               "有歧义、候选未列全或没有匹配时，park ID，关联回复 blocked，提供可共享的候选别名，再立即 watch --interval 5。")
+HEADED_GUIDE = (MATCH_GUIDE + "先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
                 "复用或创建该目录的项目聊天，通过宿主跨聊天转交来信 ID 和本机登记的操作。"
                 "看门铁律：阻塞 watch --interval 5，收到信后尝试派发。项目接单后 ack ID --handoff-receipt RECEIPT；暂时无法转交则 park ID --reason 原因。对有资格回复且未到 hop 上限的原信，关联上报 blocked，Worker 默认送负责人。处理完同批后立即重新阻塞 watch --interval 5。"
                 "awaiting-handoff 时先核对此前投递，防止重复开聊。")

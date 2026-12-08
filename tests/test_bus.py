@@ -401,11 +401,13 @@ class WorkspaceTests(Fixture):
             if exists:
                 target.mkdir()
             rid = self.task(project=alias)
-            preview = self.b.deliver(rid,dry=True)
+            if not exists:
+                self.assertEqual(self.b.deliver(rid)["decision"], "match-project")
+            preview = self.b.deliver(rid,dry=True,create_project=not exists)
             self.assertEqual((preview["decision"],preview["will_create"],preview["scope_root"],preview["workspace"]),
                              ("headed-auto",not exists,str(self.root),str(target)))
             self.assertEqual(target.exists(),exists)
-            self.assertFalse(self.b.deliver(rid)["delivered"])
+            self.assertFalse(self.b.deliver(rid,create_project=not exists)["delivered"])
             self.assertTrue(target.is_dir())
             self.assertEqual(self.b.deliver(rid)["decision"],"awaiting-handoff")
             with self.assertRaises(ValueError):
@@ -413,6 +415,118 @@ class WorkspaceTests(Fixture):
             self.b.send("planner",alias,"done","review","reviewed",parent=rid)
             self.assertEqual(self.b.ack([rid], "project-chat")["acked"],1)
             self.assertTrue(self.b.deliver(rid)["delivered"])
+
+    def test_match_handoff_and_wire_reply(self):
+        scope = self.root / "work"
+        scope.mkdir()
+        real = scope / "web-project"
+        real.mkdir()
+        for hidden in (".private", "not a project"):
+            (scope / hidden).mkdir()
+        (scope / "ordinary-file").touch()
+        args = ("workspace", "scope", "--add-root", str(scope), "--allow-create", "off", "--apply")
+        self.assertEqual(run_cli(self.b.file, *args).returncode, 0)
+        self.a.roster[self.b.me]["allow_new_projects"] = True
+        rid = self.a.send(self.b.me, "website", "task", "review", "Review the existing web project")["id"]
+        p = self.a.lookup(rid)["payload"]
+        self.b.poll()
+        self.b = bus.Bus(self.b.file)
+        def dispatch(*flags):
+            return run_cli(self.b.file, "dispatch", rid, *flags)
+        info = json.loads(dispatch().stdout)
+        self.assertEqual(info["decision"], "match-project")
+        self.assertEqual(info["candidates"], [dict(alias=real.name, workspace=str(real), root=str(scope))])
+        self.assertFalse(info["allow_create"])
+        self.assertFalse((scope / "website").exists())
+        self.assertNotEqual(dispatch("--create-project").returncode, 0)
+        for invalid in ("unknown", "../", str(real)):
+            self.assertNotEqual(dispatch("--target-project", invalid).returncode, 0)
+        self.assertNotEqual(dispatch("--target-project", real.name, "--create-project").returncode, 0)
+        with self.assertRaises(ValueError):
+            self.b.ack([rid], "unprepared")
+        for flags in (("--dry-run",), ()):
+            resolved = json.loads(dispatch("--target-project", real.name, *flags).stdout)
+            self.assertEqual((resolved["decision"], resolved["matched_project"], resolved["workspace"]),
+                             ("headed-auto", real.name, str(real)))
+        self.assertEqual(json.loads(dispatch().stdout)["decision"], "awaiting-handoff")
+        (scope / "website").mkdir()
+        self.assertEqual(json.loads(dispatch().stdout)["workspace"], str(real))
+        reply = self.b.send(self.a.me, None, "done", "review", "complete", parent=rid)
+        self.assertEqual(self.b.lookup(reply["id"])["payload"]["project"], "website")
+        self.a.poll()
+        self.assertEqual(self.a.deliver(reply["id"])["decision"], "notice")
+        self.assertEqual(self.b.ack([rid], "accepted")["acked"], 1)
+        with closing(self.b.connect()) as db:
+            route, receipt = db.execute("SELECT route,receipt FROM handoffs WHERE mid=?", (p["message_id"],)).fetchone()
+        self.assertEqual((json.loads(route)["workspace"], receipt), (str(real), "accepted"))
+
+    def test_general_manual_redirect_and_daemon_hold(self):
+        root = self.root / "work"
+        root.mkdir()
+        (root / "existing").mkdir()
+        out = run_cli(self.b.file, "workspace","scope","--add-root",str(root),"--dispatch","manual","--apply")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.b = bus.Bus(self.b.file)
+        rid = self.task(project="_general")
+        with patch.object(Path, "home", return_value=self.root):
+            request = self.b.deliver(rid, dry=True)
+            self.assertEqual(request["workspace_candidates"][0]["alias"], "existing")
+            with self.assertRaises(ValueError):
+                self.b.deliver(rid, create_project=True)
+            selected = self.b.deliver(rid, target_project="existing")
+            self.assertEqual((selected["decision"], selected["workspace"]), ("manual", str(root / "existing")))
+            self.assertEqual(self.b.deliver(rid)["decision"], "awaiting-handoff")
+            self.b.ack([rid], "accepted")
+            with closing(self.b.connect()) as db:
+                route, = db.execute("SELECT route FROM handoffs WHERE receipt='accepted'").fetchone()
+            self.assertEqual(json.loads(route)["matched_project"], "existing")
+            self.assertFalse((self.root / "agent-bus-workspaces").exists())
+        p = dict(self.b.lookup(rid)["payload"], project="typo", message_id=str(uuid.uuid4()))
+        miss = self.a.transport.post(bus.channel(self.b.me), p, None)["id"]
+        result = run_cli(self.b.file, "daemon", "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(x["id"],x["reason"]) for x in self.b.held()["items"]], [(miss,"match-project")])
+        self.assertFalse((root / "typo").exists())
+
+    def test_candidate_cap_and_target_boundaries(self):
+        root = self.root / "work"
+        other = self.root / "other"
+        root.mkdir()
+        other.mkdir()
+        for n in range(201):
+            (root / ("item-" + str(n).zfill(3))).mkdir()
+        link = root / "link"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe","/d","/c","mklink","/J",str(link),str(other)],capture_output=True,check=True)
+        else:
+            link.symlink_to(other, target_is_directory=True)
+        (other / "item-200").mkdir()
+        out = run_cli(self.b.file, "workspace","scope","--add-root",str(root),"--add-root",str(other),"--apply")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.b = bus.Bus(self.b.file)
+        p = dict(self.b.lookup(self.task())["payload"], project="unmatched", message_id=str(uuid.uuid4()))
+        rid = self.a.transport.post(bus.channel(self.b.me), p, None)["id"]
+        self.b.poll()
+        info = self.b.deliver(rid, dry=True)
+        self.assertEqual((len(info["candidates"]), info["candidate_count"]), (200,202))
+        self.assertEqual([x["alias"] for x in info["candidates"]], ["item-" + str(n).zfill(3) for n in range(200)])
+        for unsafe in ("item-200", "link", "example"):
+            with self.assertRaises(ValueError):
+                self.b.deliver(rid, target_project=unsafe)
+        bound = root / "bound"
+        bound.mkdir()
+        added = run_cli(self.b.file, "project", "add", "--alias", bound.name,
+                        "--workspace", str(bound), "--sender", self.a.me)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.b = bus.Bus(self.b.file)
+        self.assertEqual(self.b.deliver(rid, dry=True, target_project=bound.name)["decision"], "manual")
+        self.b.cfg["projects"][bound.name]["senders"] = ["human"]
+        with self.assertRaises(ValueError):
+            self.b.deliver(rid, dry=True, target_project=bound.name)
+        protected = dict(p, message_id=str(uuid.uuid4()), operation="funds")
+        rid = self.a.transport.post(bus.channel(self.b.me), protected, None)["id"]
+        self.b.poll()
+        self.assertEqual(self.b.deliver(rid, dry=True, target_project="item-000")["reason"], "protected_effect")
 
     def test_explicit_headed_and_manual_hold(self):
         rid = self.task()
@@ -1688,18 +1802,18 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "SKILL.md": "daa330f6eadc37717f2e9dfaecf2189998d6028dd23999c5fd2237e017e3f671",
+    "SKILL.md": "78201ad404ea371e138b141ac3b926420219ae63e31c980be64e226d32aae0a0",
     "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "33e4bf664dabfbd42cd33c3d706aab3eb076588839d8c3edd3850dfda7ad9781",
-    "references/harness-adapters.md": "a9870e3d5740578f8f377d177d68c058330628125d2b246a21ba0602f6464a49",
-    "scripts/bus.py": "344ae24978537bbbdd997b2d2c3838591cd717a079fdde1aee919d725548fe37",
+    "references/protocol.md": "99e72e5604279649a342df989e4350e36791fb72632acdfb05b1fd4c24c566ac",
+    "references/harness-adapters.md": "e1553718510ea66cea74e4e8bc4a02b3fadaf0e4ceff4f9bf90ff9b1a17bd2fe",
+    "scripts/bus.py": "a3f9779b393332295f4e814320881b9170b06ad625d0af4e872298c695c35942",
     "scripts/transports.py": "3c0c169f3a415d77f9866c6455c62d26b1737a15ff24dd71c68c81264fa2d62a",
-    "scripts/claim.py": "1f264b94edf274736944eebf6db46b6a41394bbcdf0810cec42efd2924ceeb01",
+    "scripts/claim.py": "1168e95ad8e31adcbcf4e88e5290486e74199873916b750d1719e5d46e3fbb11",
     "scripts/enrollment.py": "813be54d0d54d27c0ac84e4f8acc89377013beb723800a860089f383a59ccabc",
-    "scripts/maintenance.py": "2efb2566ebba2392f92b6ace4245601481a60fcc2335c3bf81314ce346eb9c5a"
+    "scripts/maintenance.py": "c14fb66445d1d9e002063836d38ec6de1fb47a749c55a091af59989e3cd29558"
 }
-SELF_SEAL = "80be4fa991ff232e17e2a2ace8a00f21704ad3a583fc4dc34e0ce74844cb047f"
+SELF_SEAL = "d9a17899019339ed5c3d769eebefe3084856af81f174a846224c28f735a1b4c1"
 
 
 def fingerprint(path, is_self=False):
@@ -2384,6 +2498,10 @@ class MaintenanceTests(Fixture):
         # The release suite supplies the exact previous ZIP as an offline test fixture.
         self.verify_upgrade("AGENT_BUS_TEST_V32_ZIP", "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab",
                             "865b26e184e00a50dd78ec94bd70f02f28b490b80693b5d28a5cf723967d858a")
+
+    def test_v4_upgrade_preserves_install_and_config(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V4_ZIP", "533f2041291714ddd1824a0499841550c5c815c65f227e4370b47f2f0a90e4f3",
+                            "3fb220f2ecbb1fc18c02d1aeade08a42190d5a156d7b045a2422c13a464569a6")
 
     def test_v321_upgrade_preserves_install_and_config(self):
         self.verify_upgrade("AGENT_BUS_TEST_V321_ZIP", "90b4ff53bcb99d7bbcd9e55162e5c6635a488acd87be1157dd33f6a529acd779",

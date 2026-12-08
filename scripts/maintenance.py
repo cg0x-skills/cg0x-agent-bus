@@ -25,6 +25,7 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "533f2041291714ddd1824a0499841550c5c815c65f227e4370b47f2f0a90e4f3",
     "90b4ff53bcb99d7bbcd9e55162e5c6635a488acd87be1157dd33f6a529acd779",
     "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab",
     "328afeca3a787a0cf7d116443c5af0eadbdbf22b5626c49080fd1c7b9dadb666",
@@ -114,6 +115,37 @@ def project_alias(value):
     from pathlib import PureWindowsPath
     return claim.identifier(value) and not (ntpath.isreserved(value) if hasattr(ntpath, "isreserved")
                                             else PureWindowsPath(value).is_reserved())
+
+
+def scoped_child(root, alias):
+    """Validate a direct, visible project directory with its actual on-disk spelling."""
+    need(project_alias(alias), "Invalid project alias")
+    path = safe_local(root / alias)
+    if not path.exists():
+        return None
+    resolved = workspace_root(path).resolve(strict=True)
+    stat = path.stat()
+    need(resolved.parent == root and not (getattr(stat, "st_file_attributes", 0) & 2
+         or getattr(stat, "st_flags", 0) & 0x8000), "Invalid or hidden project directory")
+    return resolved if resolved.name == alias else None
+
+
+def workspace_candidates(roots):
+    candidates = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for child in root.iterdir():
+            if not project_alias(child.name):
+                continue
+            try:
+                path = scoped_child(root, child.name)
+            except (ValueError, OSError):
+                continue
+            if path:
+                candidates.append(dict(alias=child.name, workspace=str(path), root=str(root)))
+    candidates.sort(key=lambda item: (item["alias"], item["root"]))
+    return candidates[:200], len(candidates)
 
 
 def workspace_suggest():
