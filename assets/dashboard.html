@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="bus-dashboard-token" content="{{TOKEN}}"><meta name="refresh-seconds" content="{{INTERVAL}}">
+<title>Agent Bus 观测看板</title>
+<style>
+:root{color-scheme:light;--ink:#182838;--muted:#506479;--line:#cbd5dc;--brand:#12615e;--panel:white;font:15px/1.5 system-ui,sans-serif;background:#f4f6f7;color:var(--ink)}
+*{box-sizing:border-box}body{margin:0}main,header>div{max-width:1600px;margin:auto;padding:20px clamp(12px,3vw,48px)}header{background:#19343b;color:white}header>div,.bar,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}h1,h2,h3,p{margin:0}h1{font-size:clamp(21px,3vw,32px);letter-spacing:-.04em}h2{font-size:17px}h3{font-size:15px}.push{margin-left:auto}button,input,select{font:inherit;color:inherit}button,select,input{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 10px}button{cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--brand);background:#e0f1ed}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #cf8422}header button{background:transparent;border-color:#758c91;color:white}header button:hover{color:var(--ink)}.mono,time,code{font:13px/1.5 ui-monospace,monospace}.muted,small{color:var(--muted)}#watcher,#health{border-radius:20px;padding:3px 9px;background:#d4f3dd;color:#174c31}#watcher.retry,#health.bad,#warnings:not(:empty){background:#fff0da;color:#663912}#warnings:not(:empty){margin:16px 0;padding:12px;border-left:3px solid #c18432}
+#watcher.stopped{background:#ffe0dd;color:#782319}section{margin:0 0 22px}.strip{display:flex;gap:10px;overflow:auto;padding:6px 0}.peer,.kpi,.card,article{background:white;border:1px solid var(--line);border-radius:8px;padding:12px}.peer{min-width:195px;max-width:310px;flex:none}.peer p,.card p,.line{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.metrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px}.kpi{text-align:left;border-top:3px solid var(--accent,var(--brand))}.kpi strong{display:block;font:600 27px/1.3 ui-monospace,monospace}.pending{--accent:#997326}.in_progress{--accent:#2f66a0}.blocked{--accent:#a83a35}.done{--accent:#327453}.bar{margin:14px 0}.bar input{flex:1;min-width:150px}.board{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;align-items:start}.lane{min-width:0;background:#eaf0f1;padding:10px;border-radius:8px}.lane h3{border-top:3px solid var(--accent);padding:9px 2px}.card{display:block;text-align:left;width:100%;margin:6px 0;min-width:0}.card strong{display:block}.badge{color:var(--accent);font-weight:650}.list{display:grid;gap:4px}.list .card{display:grid;grid-template-columns:.7fr 1fr 1fr 2fr;gap:10px;align-items:center;margin:0}.empty{padding:12px;color:var(--muted)}
+dialog{position:fixed;inset:0 0 0 auto;margin:0;width:min(560px,100vw);max-width:100vw;height:100%;max-height:100%;border:0;border-left:1px solid var(--line);padding:24px;background:#f4f6f7;color:var(--ink)}dialog::backdrop{background:#14242b55}dialog article{margin-top:12px;overflow-wrap:anywhere}dialog pre{white-space:pre-wrap;font:inherit;overflow-wrap:anywhere}dialog .row{margin:9px 0}dialog code{overflow-wrap:anywhere;flex:1}.close{float:right}label{display:inline-flex;align-items:center;gap:5px}#who{font-weight:550}
+@media(max-width:920px){.board{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:600px){.board{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.list .card{grid-template-columns:1fr 1fr}.push{margin-left:0}.kpi{padding:8px}.bar label{font-size:13px}.bar input{flex-basis:100%}}
+</style></head><body><header><div><h1>Agent Bus 观测看板</h1><span id="who"></span><span id="health"></span><span id="watcher"></span><span class="push" id="mode"></span><label id="autoLabel"><input type="checkbox" id="auto" checked>自动刷新</label><button id="refresh">刷新</button><time id="stamp"></time></div></header>
+<main><div id="warnings" role="status"></div><section><h2>节点</h2><div id="peers" class="strip"></div></section>
+<section aria-label="工单状态"><div id="counts" class="metrics"></div></section><section><h2>工单</h2>
+<div class="bar"><label>状态<select id="status"></select></label><label>节点<select id="agent"></select></label><label>项目<select id="project"></select></label><input id="query" type="search" aria-label="搜索工单" placeholder="搜索正文、项目、ID 或产物引用"><button id="view" aria-pressed="false">紧凑列表</button></div>
+<div id="orders"></div></section></main><dialog id="drawer" aria-label="工单详情"><button class="close" id="close">关闭</button><div id="detail"></div></dialog>
+<!-- SNAPSHOT -->
+<script>
+"use strict";
+const el=id=>document.getElementById(id), names={all:"全部",pending:"待接单",in_progress:"执行中",blocked:"卡住了",done:"已完成"};
+const states=Object.keys(names).slice(1), snapshot=el("bus-snapshot-data"), interval=Number(document.querySelector('meta[name="refresh-seconds"]').content);
+let data, compact=false, active=null, loading=false, timer=null;
+function node(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n}
+function when(t){return t==null?"尚无记录":new Date(t*1000).toLocaleString()}
+function age(sec){if(sec<60)return sec+" 秒";if(sec<3600)return Math.floor(sec/60)+" 分钟";return Math.floor(sec/3600)+" 小时"}
+function options(id,choices){const s=el(id),old=s.value;s.replaceChildren();for(const [value,label] of choices){const o=node("option",label);o.value=value;s.append(o)}if(choices.some(x=>x[0]===old))s.value=old}
+function people(o){return o.timeline.flatMap(r=>[r.payload.from,r.payload.to])}
+function card(o){const c=node("button",null,"card "+o.status);c.append(node("span",names[o.status],"badge"),node("strong",o.project+" · "+o.operation,"line"),node("p",o.from+" → "+o.to,"mono"),node("p",o.stuck_reason||o.body),node("small","周期耗时 "+age(o.elapsed_seconds)));c.onclick=()=>show(o);return c}
+function orders(){if(!data)return;const q=el("query").value.toLocaleLowerCase(),s=el("status").value,a=el("agent").value,p=el("project").value;
+const visible=data.orders.filter(o=>(s==="all"||s===o.status)&&(!a||people(o).includes(a))&&(!p||o.project===p)&&(!q||[o.thread_id,o.project,...o.timeline.flatMap(r=>[r.id,r.payload.message_id,r.payload.body,r.payload.artifact_ref])].some(v=>v&&v.toLocaleLowerCase().includes(q))));
+const box=el("orders");box.replaceChildren();box.className=compact?"list":"board";if(!visible.length){box.append(node("p","没有符合当前条件的工单","empty"));return}
+if(compact){visible.forEach(o=>box.append(card(o)));return}
+for(const st of states){if(s!=="all"&&s!==st)continue;const lane=node("div",null,"lane "+st),rows=visible.filter(o=>o.status===st);lane.append(node("h3",names[st]+" · "+rows.length));rows.forEach(o=>lane.append(card(o)));if(!rows.length)lane.append(node("p","暂无工单","empty"));box.append(lane)}}
+function copyField(parent,label,value){if(!value)return;const r=node("div",null,"row"),b=node("button","复制");b.onclick=async()=>{try{await navigator.clipboard.writeText(value);b.textContent="已复制"}catch{const range=document.createRange();range.selectNodeContents(r.querySelector("code"));const sel=window.getSelection();sel.removeAllRanges();sel.addRange(range);b.textContent="请手动复制"}};r.append(node("small",label),node("code",value),b);parent.append(r)}
+function show(o){active=o.thread_id;const d=el("detail");d.replaceChildren(node("h2",o.project+" · "+names[o.status]),node("p",o.from+" → "+o.to+" · "+o.operation),node("pre",o.body));
+if(o.stuck_reason)d.append(node("p","卡点 · "+o.stuck_reason));if(o.safety_effect)d.append(node("p","安全边界 · "+o.safety_effect));
+copyField(d,"线程",o.thread_id);copyField(d,"当前传输",o.active_id);copyField(d,"产物",o.artifact_ref);d.append(node("h3","消息时间线"));
+for(const r of o.timeline){const p=r.payload,box=node("article");box.append(node("strong",p.kind+" · "+p.from+" → "+p.to),node("p",when(r.created_at)+" · "+r.status,"muted"),node("pre",p.body));
+copyField(box,"传输",r.id);copyField(box,"消息",p.message_id);copyField(box,"回复",r.reply_to);copyField(box,"返工",p.rework_of);copyField(box,"产物",p.artifact_ref);
+for(const [label,v] of [["暂存",r.local_parked],["已舍弃",r.local_discarded],["交付回执",r.handoff_receipt],["反馈",p.feedback]])if(v)box.append(node("p",label+" · "+(typeof v==="string"?v:JSON.stringify(v))));d.append(box)}
+if(!el("drawer").open)el("drawer").showModal()}
+function renderWatcher(w){
+  const badge=el("watcher"), alive=w&&w.alive;
+  const retry=alive&&w.state==="reconnecting", watching=alive&&w.state==="watching";
+  badge.className=watching?"":retry?"retry":"stopped";
+  badge.textContent=watching?"● 守信中":retry?"● 重连中":"● 守信已停";
+  badge.title=w&&w.pid?w.mode+" · PID "+w.pid+" · 最近心跳 "+when(w.heartbeat_at):"本站无有效监听心跳";
+}
+function render(v){data=v;renderWatcher(v.node.watcher);const n=v.node,h=n.transport_health;el("who").textContent=n.identity+" · "+n.role;el("health").className=h.ok?"":"bad";el("health").textContent=(h.ok?"● 正常":"● 不可达")+" · "+n.transport_type;el("stamp").textContent=when(v.generated_at);el("warnings").replaceChildren(...v.warnings.map(w=>node("p",w)));
+const peers=el("peers");peers.replaceChildren();for(const x of v.nodes){const c=node("div",null,"peer");c.append(node("strong",x.agent_id+" · "+x.role),node("p",x.strengths,"muted"),node("p","待接 "+x.pending+"　执行 "+x.in_progress+"　卡住 "+x.blocked),node("small",when(x.last_activity)));peers.append(c)}
+options("status",Object.entries(names));const agents=new Set([...v.nodes.map(x=>x.agent_id),...v.orders.flatMap(people)]);options("agent",[["","全部"],...Array.from(agents).sort().map(x=>[x,x])]);options("project",[["","全部"],...Array.from(new Set([...n.projects,...v.orders.map(o=>o.project)])).sort().map(x=>[x,x])]);
+el("counts").replaceChildren();for(const [k,l] of Object.entries(names)){const b=node("button",l,"kpi "+k);b.append(node("strong",v.counts[k==="all"?"total":k]));b.onclick=()=>{el("status").value=k;orders()};el("counts").append(b)}orders();
+if(active){const o=v.orders.find(x=>x.thread_id===active);if(o)show(o);else el("drawer").close()}}
+function scheduleRefresh(){
+  clearTimeout(timer);
+  if(!loading && el("auto").checked)
+    timer=setTimeout(refresh,Math.min(2147483647,Math.max(1,interval*1000)));
+}
+async function refresh(){
+  if(loading)return;
+  clearTimeout(timer);
+  loading=true;
+  const button=el("refresh");
+  button.disabled=true;
+  button.textContent="刷新中...";
+  if(!data)el("warnings").textContent="正在读取站内工单...";
+  try{
+    const res=await fetch("/api/board",{headers:{"X-Dashboard-Token":document.querySelector('meta[name="bus-dashboard-token"]').content},cache:"no-store"});
+    if(!res.ok)throw Error();
+    render(await res.json());
+  }catch{
+    el("warnings").textContent="读取失败，请检查本机服务并刷新。";
+    el("watcher").textContent="守信状态未知";
+    el("watcher").className="retry";
+    el("watcher").title="未取得新的心跳状态";
+    el("health").textContent="● 连接中断";
+    el("health").className="bad";
+  }finally{
+    button.disabled=false;
+    button.textContent="刷新";
+    loading=false;
+    scheduleRefresh();
+  }
+}
+el("view").onclick=()=>{compact=!compact;el("view").setAttribute("aria-pressed",String(compact));orders()};el("close").onclick=()=>el("drawer").close();el("drawer").onclose=()=>{active=null};
+for(const id of ["status","agent","project","query"])el(id).oninput=orders;
+if(snapshot){el("mode").textContent="静态快照";el("autoLabel").remove();el("refresh").remove();render(JSON.parse(snapshot.textContent))}
+else{el("mode").textContent="实时 · "+interval+"s";el("refresh").onclick=refresh;el("auto").onchange=scheduleRefresh;refresh()}
+</script></body></html>

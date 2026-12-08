@@ -124,3 +124,23 @@ HTTP Hub v1 exposes up to 200 oldest and 200 newest pending records without an o
 Exact local bindings and exact directory names use their normal dispatch path. A missing scoped project returns `match-project` with up to 200 sorted direct-child candidates and their total count. The Inbox reads the requested alias and task as data. For a single clear match run `dispatch ID --target-project ALIAS --dry-run`, verify the existing workspace, then repeat without `--dry-run`. Duplicate targets across roots require operator resolution. For a general task the preview includes `workspace_candidates` when a scope exists. Explicit bindings retain their own authorization.
 
 For ambiguous, incomplete or unmatched choices, park the item, send a linked blocked report with only shareable candidate aliases and immediately resume watch. Daemon parks unresolved matches. Only a task explicitly requesting a new project can use `dispatch ID --create-project` under local creation permission in headed-auto mode. On transfer record the receiving project's receipt with `ack ID --handoff-receipt RECEIPT`. The selected directory is local handoff metadata. Reply with `send --reply-to ID` and omit `--project` to inherit the original envelope project.
+
+## 只读观测
+
+`bus.py --config FILE board [--limit 200] [--agent ID] [--status all|pending|in_progress|blocked|done]` 输出一份 JSON。limit 为 1–200。节点筛选匹配线程内任一发送或接收方。counts 和 nodes 统计筛选后的线程，每节点每线程只计一次。
+
+`bus.py --config FILE dashboard [--host 127.0.0.1] [--port 0] [--limit 200] [--poll-interval 5] [--open]` 在标准输出报告回环地址后等待；端口 0 由系统分配，刷新周期以正秒数指定。可选 localhost 或 IPv6 回环。浏览器访问输出的原地址；Ctrl+C 关闭。令牌只从首页传给同源请求，服务端检查 Host、取站上下文与独立进程口令。响应禁止缓存，没有跨域读权限。Hub Bearer 留在 Python 进程。本机能读首页的程序也能访问此视图。
+
+`dashboard --snapshot NEW.html` 原子写入全新的本地文件，拒绝链接和覆盖。回执含 mode、path、orders、counts。快照可断网打开，包含当时窗口内的消息全文、产物引用与本机回执；保存和分享时按这些内容的权限处理。
+
+JSON 的 generated_at、last_activity、created_at 和 acked_at 使用 Unix 秒。node 提供身份、角色、负责人、传输类型及健康、项目别名与联系人简介。nodes 汇总各节点状态数量与最后活动时间；counts 含 total 与四种状态。orders 优先显示 blocked、pending、in_progress、done，同类按最近活动倒序。timeline 以时间和传输 ID 排序，包含原信封、传输状态与可用的 local_parked、local_discarded、handoff_receipt。active_id 指向当前周期，elapsed_seconds 从接单或创建时起计，结单后停止累计。stuck_reason 和 safety_effect 给出本机暂存或业务拦截原因。
+
+HTTP Hub 按本站登记节点的精确频道读取最近历史，回环 Hub（含 SSH 本地转发）按节点标识排序后逐频道读取，非回环 HTTPS Hub 最多并发四个频道；只有某频道返回满 limit 条时，才补读该频道最早 200 条 pending。看板对健康检查和历史 GET 的临时网络故障依次等待 1、2 秒重试。健康检查失败或所有频道读取失败时返回空看板及健康错误；部分频道失败时保留成功频道，warnings 列出缺失频道，计数仅涵盖已读取部分。local-dir 在 SQL 窗口内排除入网专用频道，业务历史满窗时才补读 pending。各窗口按传输 ID 合并，计数可超过单个窗口上限。看板首次读取时显示加载提示，刷新期间保留上一屏数据；自动刷新间隔从上一次请求结束时起算。Relay 使用本站登记节点的频道。warnings 指出窗口边界、损坏记录和降级情况。计数和时间线只覆盖可见窗口；Hub 或隧道不可读时返回空列表与健康错误。读取本机账本无需创建数据库。若 WAL 模式的数据库缺少日志或共享索引，看板会提示降级；常规写入端下次打开该库后即可刷新。最新 task（含返工）开启新周期；活动 task 的暂存或 blocked 回执归入卡住，done 结束任务，answer 结束 question，独立 fyi 归档或舍弃后完成。待处理锚点归入 pending，已接单且等待结果的锚点归入 in_progress。
+
+## 守信重连、心跳与会话恢复
+
+watch 和 daemon 对 HTTP Hub 的只读 GET 使用进程内退避：1、2、4、8、15、30、60 秒，之后维持 60 秒。`--max-transient-retries 0` 是默认值，正整数限制每次 GET 的重试次数（含 daemon --once）；成功后复位。超时、连接中断、短读、网络不可达或临时 DNS 故障触发重连。首次断线及恢复分别向 stderr 输出 disconnected、reconnected JSON，等待期间 stdout 静默。HTTP 错误（含 401/403/503）、配置、信封及宿主错误直接交给现有错误处理。发送、适配器、归档等有副作用的调用沿用既有回执机制。wait-reply 的有界退避与截止时间保持独立。
+
+每个活动站点使用独立 state_dir。watcher.json 原子记录 pid、mode、started_at、heartbeat_at（Unix 秒）、state、interval、failures 与可用的宿主 conversation_id。空闲或重连期间每 12 秒续写；正常退出按 PID 及启动时间清理自己的记录。突然断电或强制结束可留下旧记录。看板只读检查 PID 和心跳，默认 90 秒为过期阈值；node.watcher 的 alive 与 state 对应守信中、重连中或守信已停。会话 ID 仅供本机恢复。SSH 模板使用 ServerAliveInterval=10、ServerAliveCountMax=3，约 30 秒检出死链；重新拉起由既有托管器负责。Antigravity 后台 watch 开启退出通知，省略 NotificationTimeoutSeconds 和定时巡检。
+
+`inbox heal --harness antigravity [--stale-seconds 90] [--no-archive-stale] [--force] [--apply]` 默认只读预览。健康监听返回 healthy_noop。使用宿主授权的回环 ConversationService 枚举未归档候选，已绑定 ID 支持改名。只有标题线索时，核对归属后用 --conversation-id ID 选定旧 Inbox，或选择保留。--apply 默认归档已确认的旧 Inbox、创建新会话并请求置顶和后台守信；pin/watch 的实际状态仍依宿主回执。--force 可在健康时换新或在核对上次不确定回执后再建，已有监听须先退出才能开始第二个消费者。命令不会结束旧进程。其他宿主给出手动指引。预览、看板、宿主列表均不写心跳或修改会话。

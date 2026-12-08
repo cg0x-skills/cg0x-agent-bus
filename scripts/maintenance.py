@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager, ExitStack
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -20,11 +21,20 @@ from transports import ensure_token, read_token, safe_local, windows_private
 ROOT = Path(__file__).resolve().parents[1]
 # A locally supplied FastAPI release must match the upstream code reviewed against the legacy contracts.
 FASTAPI_RELEASE = "fa495017001298695cb6d26498ddc5cd0a3f4bfe9b83a8b0cbef9f2cca8aed2e"
-BASE_FILES = set(claim.FILES) - {"scripts/maintenance.py"}
+BASE_FILES = {"SKILL.md", "assets/config.example.json", "assets/hub_server.py", "references/harness-adapters.md",
+              "references/protocol.md", "scripts/bus.py", "scripts/claim.py", "scripts/enrollment.py",
+              "scripts/transports.py", "tests/test_bus.py"}
+LEGACY_11_FILES = BASE_FILES | {"scripts/maintenance.py"}
 BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "a712a16bf9dc7e57d36af5d8e5f479a0c8bccb1710496278e0754bce33e799fe",
+    "4e9bd05854db68b04de8c918a79b45653cceefa0871ff3e50b1965333148dbed",
+    "22e97ed8fa7efb11ebde9902083bcd53026fb7c97c11374e0266e49d913b4ae4",
+    "2d543e4bb2190aa099805980fca4ef553126998859dc02adaafbe56867ffa6b9",
+    "2fc9852e421adb0db6cc15466d3f7e2612e4c70c34b3c0c3734032288dc37f94",
+    "cb6ad529632efea1f2e47b0072e2b8e834cc76316d305be18f751f45a7328210",
     "8c15c2a4faef65ea4cc4986fd843ea37ba3de1b4257068f84ade3b25a07047c0",
     "533f2041291714ddd1824a0499841550c5c815c65f227e4370b47f2f0a90e4f3",
     "90b4ff53bcb99d7bbcd9e55162e5c6635a488acd87be1157dd33f6a529acd779",
@@ -42,6 +52,65 @@ PREVIOUS_TREES = {
 
 def stamp():
     return str(time.time_ns()) + "-" + uuid.uuid4().hex
+
+
+def pid_exists(pid):
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x100000 | 0x1000, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == 5
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259
+                    and kernel.WaitForSingleObject(handle, 0) == 258)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def conversation_id(value):
+    return isinstance(value, str) and 0 < len(value) <= 256 and all(c.isalnum() or c in "-_." for c in value)
+
+
+def watcher_status(state_dir, stale_seconds=90, binding=None):
+    need(math.isfinite(stale_seconds) and stale_seconds > 0, "Choose a positive heartbeat age")
+    try:
+        path = plain(Path(state_dir) / "watcher.json")
+        with path.open("rb") as src:
+            raw = src.read(8193)
+        need(len(raw) <= 8192, "Invalid heartbeat")
+        data = json.loads(raw)
+        pid, beat, start = data["pid"], data["heartbeat_at"], data["started_at"]
+        need(type(pid) is int and 0 < pid <= 2147483647 and data["mode"] in ("watch", "daemon")
+             and data["state"] in ("watching", "reconnecting")
+             and all(type(n) in (int, float) and math.isfinite(n) for n in (beat, start, data["interval"]))
+             and 0 < start <= beat and data["interval"] > 0 and type(data["failures"]) is int and data["failures"] >= 0
+             and (data["conversation_id"] is None or conversation_id(data["conversation_id"])), "Invalid heartbeat")
+        if binding is not None and data.get("station") != binding:
+            return dict(alive=False, state="stopped", other_station=True)
+        result = {key:data[key] for key in ("pid","mode","started_at","heartbeat_at","state","interval","failures","conversation_id")}
+        result["process_alive"] = pid_exists(pid)
+        result["alive"] = result["process_alive"] and 0 <= time.time() - beat <= stale_seconds
+        if not result["alive"]:
+            result["state"] = "stale"
+        return result
+    except FileNotFoundError:
+        return dict(alive=False, state="stopped")
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return dict(alive=False, state="stale", unreadable=True)
 
 
 def check_darwin_mount(path):
@@ -339,17 +408,22 @@ def atomic(path, raw, new=False, private=False):
 
 
 @contextmanager
-def lock(path):
+def lock(path, blocking=True):
     path = plain(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open("a+b") as f:
         f.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            if not blocking:
+                raise ValueError("An active consumer owns the station watcher lock") from None
+            raise
         try:
             yield
         finally:
@@ -396,7 +470,7 @@ def skill_upgrade(a):
         old = tree(at)
         valid = (not at.exists() or old == data or
                  set(old) == BASE_FILES and tree_digest(old) == BASE_TREE or
-                 set(old) == set(claim.FILES) and tree_digest(old) in PREVIOUS_TREES)
+                 set(old) in (LEGACY_11_FILES, set(claim.FILES)) and tree_digest(old) in PREVIOUS_TREES)
         if not valid and a.previous_package_file and a.previous_sha256:
             prev = claim.read_package(plain(a.previous_package_file))
             need(sha(prev) == a.previous_sha256, "Old package differs from its external pin")

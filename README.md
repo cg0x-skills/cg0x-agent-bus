@@ -53,6 +53,20 @@ python -I -B -X utf8 scripts/bus.py --config CONFIG send --to reviewer --project
 python -I -B -X utf8 scripts/bus.py --config CONFIG wait-reply --reply-to TASK_ID --after-id BLOCKED_ID
 ```
 
+## 查看工单与监听状态
+
+在站点配置所在的设备运行以下命令。board 输出工单和监听状态的 JSON，dashboard 提供只读回环页面。离线快照包含所选窗口的消息正文，请按原信的访问范围保存与分享。
+
+```sh
+python -I -B -X utf8 scripts/bus.py --config CONFIG board
+python -I -B -X utf8 scripts/bus.py --config CONFIG dashboard --open
+python -I -B -X utf8 scripts/bus.py --config CONFIG dashboard --snapshot NEW.html
+```
+
+同一站点只运行一个消费者。可见 Inbox 使用 `watch` 等待来信，已配置后台投递的站点可用 `daemon`。两者遇到临时网络读错会持续重连，默认退避最长 60 秒。看板显示监听心跳和重连状态。
+
+Antigravity 的监听异常时，先用 `inbox heal --harness antigravity` 预览。核对列出的独立会话及拟归档目标，确认后再加 `--apply`。切换前让原消费者正常退出，置顶和重新开始守信分别核对宿主回执。[监听与恢复](references/protocol.md)
+
 ## 宿主怎么选
 
 在克隆目录运行 `python -I -B -X utf8 scripts/bus.py harness-check --harness workbuddy`。可将最后一个参数换成下表的名称。没有通过项目级验收时，可用独立 Inbox 收信，由操作员转交项目。
@@ -64,6 +78,6 @@ python -I -B -X utf8 scripts/bus.py --config CONFIG wait-reply --reply-to TASK_I
 | `zcode` | 已核实桌面技能导入。独立无头接口尚待确认，使用 Inbox 人工转交。[桌面安装](https://zcode.z.ai/en/docs/install) |
 | `kimi` | 已查 Kimi Work 的工具用于幻灯片和群聊。独立的 Kimi Code CLI 提供非交互提示词和流式输出，需单独配置项目桥接。[CLI 安装](https://www.kimi.com/en/help/kimi-code/preparation) |
 
-完整的宿主参数、受控适配器和验收条件见[宿主指南](references/harness-adapters.md)。在克隆目录运行 `python -B -X utf8 tests/test_bus.py` 可执行离线单测。内嵌邀请只分发经校验的 11 个技能文件。通过邀请安装的 Worker 可用经独立核验的 ZIP 升级；Git 克隆目录由 Git 管理。[升级与恢复](references/protocol.md#station-maintenance)
+完整的宿主参数、受控适配器和验收条件见[宿主指南](references/harness-adapters.md)。在克隆目录运行 `python -B -X utf8 tests/test_bus.py` 可执行离线单测。内嵌邀请只分发经校验的 13 个技能文件。通过邀请安装的 Worker 可用经独立核验的 ZIP 升级；Git 克隆目录由 Git 管理。[升级与恢复](references/protocol.md#station-maintenance)
 
 按 [Apache License 2.0](LICENSE) 分发。

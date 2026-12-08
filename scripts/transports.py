@@ -40,6 +40,12 @@ class NoRedirect(request.HTTPRedirectHandler):
 class ReadDeadline(Exception):
     """A bounded enrollment read used its remaining time."""
 
+def transient_read(exc):
+    reason = exc.reason if isinstance(exc, error.URLError) else exc
+    return isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead)) or (
+        isinstance(reason, OSError) and reason.errno in
+        (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, socket.EAI_AGAIN))
+
 def http_json(url, headers, body=None, limit=None, timeout=15):
     target = parse.urlsplit(url)
     if (not target.hostname or target.username or target.password or target.fragment or
@@ -196,6 +202,7 @@ def ensure_token(path, existing=None):
 
 
 class HttpHub:
+    monitor_read = None
     read_delays = ()
     read_deadline = None
 
@@ -214,15 +221,14 @@ class HttpHub:
 
     def get(self, path, **params):
         url = self.base + "/hub/" + path + "?" + parse.urlencode(params)
+        if self.monitor_read is not None:
+            return self.monitor_read(lambda: self.exchange(url, self.headers))
         delays = iter(self.read_delays)
         while True:
             try:
                 return self.exchange(url, self.headers)
             except (OSError, IncompleteRead) as exc:
-                reason = exc.reason if isinstance(exc, error.URLError) else exc
-                transient = isinstance(reason, (TimeoutError, ConnectionError, IncompleteRead)) or (
-                    isinstance(reason, OSError) and reason.errno in
-                    (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, socket.EAI_AGAIN))
+                transient = transient_read(exc)
                 delay = next(delays, None)
                 if transient and self.read_deadline is not None:
                     remaining = self.read_deadline - time.monotonic()

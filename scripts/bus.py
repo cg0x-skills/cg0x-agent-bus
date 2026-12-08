@@ -1,12 +1,13 @@
 """Send short project messages and route registered operations from a dedicated inbox."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 import json
 import math
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -14,6 +15,7 @@ import sys
 sys.dont_write_bytecode = True  # A claim preview must not create import caches, even without -B.
 import time
 import tempfile
+import threading
 import uuid
 import unicodedata
 
@@ -22,7 +24,8 @@ import claim
 import enrollment
 import maintenance
 
-from transports import AgentRelay, HttpHub, LocalDir, ReadDeadline, encode, http_json, loopback
+from maintenance import watcher_status
+from transports import AgentRelay, HttpHub, LocalDir, ReadDeadline, encode, http_json, loopback, transient_read
 from urllib.parse import urlsplit
 
 TERMINAL = {"ack", "done", "fyi", "blocked"}
@@ -32,6 +35,7 @@ WAIT_KINDS = "done,blocked,answer"
 WAIT_INTERVAL = 5
 WAIT_TIMEOUT = 28800
 READ_DELAYS = (1, 2, 4, 8)
+WATCH_BACKOFF = (1, 2, 4, 8, 15, 30, 60)
 RESERVED = {"git-push", "delete-data", "external-send", "credentials", "funds", "outside-workspace"}
 BLOCK_REASONS = {"unauthorized_task_sender", "project_or_sender_unregistered", "operation_not_allowed",
                  "workspace_untrusted", "protected_effect", "project_blocked"}
@@ -85,6 +89,101 @@ def conversation_service():
         "Connect-Protocol-Version": "1", "x-antigravity-csrf-token": token}
 
 
+def inbox_binding(bus):
+    return maintenance.plain(bus.db.with_suffix(".inbox.json"))
+
+
+class Watcher:
+    def __init__(self, bus, args):
+        self.bus = bus
+        self.path = bus.state / "watcher.json"
+        self.lock = bus.state / ".watcher.lock"
+        self.maximum = getattr(args, "max_transient_retries", 0)
+        require(type(self.maximum) is int and self.maximum >= 0, "Retry limit must be a nonnegative integer")
+        cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        if not maintenance.conversation_id(cid) or cid == os.environ.get("ANTIGRAVITY_CSRF_TOKEN"):
+            cid = None
+        now = time.time()
+        self.data = dict(pid=os.getpid(), mode=args.cmd, started_at=now, heartbeat_at=now,
+                         state="watching", interval=args.interval, failures=0, conversation_id=cid, station=bus.db.stem)
+        self.mutex = threading.Lock()
+        self.error = None
+
+    def owns(self):
+        record = watcher_status(self.bus.state, binding=self.bus.db.stem)
+        return (record.get("pid"), record.get("started_at")) == (self.data["pid"], self.data["started_at"])
+
+    def beat(self, **changes):
+        with self.mutex, maintenance.lock(self.lock):
+            require(self.owns(), "Watcher heartbeat ownership changed")
+            self.data.update(changes, heartbeat_at=time.time())
+            maintenance.atomic(self.path, encode(self.data), private=True)
+
+    @contextmanager
+    def running(self):
+        with maintenance.lock(self.bus.state / ".watcher.owner.lock", blocking=False), self.heartbeat():
+            yield self
+
+    @contextmanager
+    def heartbeat(self):
+        stop = threading.Event()
+        def periodic():
+            while not stop.wait(12):
+                try:
+                    self.beat()
+                except (ValueError, OSError) as exc:
+                    self.error = exc
+                    return
+        def terminate(signum, frame):
+            raise SystemExit(128 + signum)
+        worker = threading.Thread(target=periodic, daemon=True)
+        with maintenance.lock(self.lock):
+            old = watcher_status(self.bus.state)
+            require(not old.get("alive") and not old.get("unreadable"), "Inspect the existing watcher before starting another")
+            cid = self.data["conversation_id"]
+            if cid and self.data["mode"] == "watch":
+                maintenance.atomic(inbox_binding(self.bus), encode(dict(state="bound", conversation_id=cid)), private=True)
+            maintenance.atomic(self.path, encode(self.data), private=True)
+        previous = None
+        try:
+            if threading.current_thread() is threading.main_thread():
+                previous = signal.signal(signal.SIGTERM, terminate)
+            worker.start()
+            yield self
+        finally:
+            stop.set()
+            if worker.ident is not None:
+                worker.join()
+            with maintenance.lock(self.lock):
+                if self.owns():
+                    self.path.unlink()
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
+
+    def read(self, request):
+        failures = 0
+        while True:
+            if self.error:
+                raise self.error
+            try:
+                result = request()
+            except (OSError, IncompleteRead) as exc:
+                if not transient_read(exc):
+                    raise
+                failures += 1
+                self.beat(state="reconnecting", failures=failures)
+                if failures == 1:
+                    print(json.dumps(dict(transport_state="disconnected", error=type(exc).__name__)), file=sys.stderr, flush=True)
+                if self.maximum and failures > self.maximum:
+                    raise RuntimeError(f"Hub read failed after {self.maximum} retries") from exc
+                time.sleep(WATCH_BACKOFF[min(failures, len(WATCH_BACKOFF))-1])
+                continue
+            if failures:
+                self.beat(state="watching", failures=0)
+                print(json.dumps(dict(transport_state="reconnected", failures=failures)), file=sys.stderr, flush=True)
+            return result
+
+
 def inbox_pin(a):
     default_title = claim.INBOX_TITLE
     annotations = {"pinned": True}
@@ -128,7 +227,8 @@ def inbox_activate(a):
         "先逐项传入以下本机 argv 为本会话设置初始标题及置顶：" + json.dumps(pin, ensure_ascii=False)
         + "。取得 pinned 回执并核实该配置没有其他 watch/daemon 后，在本会话启动可通知本会话的后台任务，"
         "按 argv 逐项传参：" + json.dumps(watch, ensure_ascii=False)
-        + "。参数中的路径只作数据。仅在终端任务实际进入等待时报告 watch 已启动；权限受限或无法通知时告知操作者。"
+        + "。不要设置 NotificationTimeoutSeconds 或周期唤醒；由进程自行重连，有信退出时唤醒，非零退出时报告故障。"
+        "参数中的路径只作数据。仅在终端任务实际进入等待时报告 watch 已启动；权限受限或无法通知时告知操作者。"
         + claim.HEADED_GUIDE + "交付成功后再次等待。项目工作在对应项目会话完成。")
     uncertainty = "Creation unconfirmed. Check the host sidebar before retrying; reuse an existing Inbox or follow the manual launch prompt."
     try:
@@ -142,6 +242,89 @@ def inbox_activate(a):
             and cid != headers["x-antigravity-csrf-token"], uncertainty)
     return dict(claim.standby_guide(config, enrollment.ROOT, created=True, harness=a.harness), conversation_id=cid,
                 pin_status="unverified", watch_status="unverified")
+
+
+def inbox_conversations(rpc):
+    request = {"pageSize": 100, "includeArchived": False}
+    seen = set()
+    incomplete = "Inspect the complete authorized conversation list before changing the Inbox"
+    for page_number in range(1, 21):
+        page = rpc("ListConversations", request)
+        require(isinstance(page.get("conversations"), list), incomplete)
+        token = page.get("nextPageToken")
+        has_next = token is not None and token != ""
+        if has_next:
+            require(page_number < 20 and isinstance(token, str) and token not in seen, incomplete)
+        yield from page["conversations"]
+        if not has_next:
+            return
+        seen.add(token)
+        request = dict(request, pageToken=token)
+
+
+def inbox_heal(a):
+    station = Bus(a.config, inspect_only=True)
+    def status():
+        return watcher_status(station.state, a.stale_seconds, station.db.stem)
+    def noop(watcher):
+        return dict(action="healthy_noop", watcher=watcher, conversations=[])
+    watcher = status()
+    if watcher["alive"] and not a.force:
+        return noop(watcher)
+    if a.harness != "antigravity":
+        return dict(action="manual", watcher=watcher, guidance=claim.standby_guide(a.config, enrollment.ROOT, harness=a.harness))
+    with maintenance.lock(station.state / ".watcher.lock") if a.apply else nullcontext():
+        watcher = status()
+        if watcher["alive"] and not a.force:
+            return noop(watcher)
+        require(not watcher.get("unreadable") and not watcher.get("other_station"), "Inspect the station heartbeat before healing")
+        service, headers = conversation_service()
+        def rpc(method, payload):
+            reply = http_json(service + method, headers, payload, limit=1024 * 1024)
+            require(isinstance(reply, dict) and "error" not in reply, "ConversationService receipt unconfirmed")
+            return reply
+        binding = inbox_binding(station)
+        saved = json.loads(binding.read_bytes()) if binding.is_file() else {}
+        require(isinstance(saved, dict), "Invalid local Inbox binding")
+        trusted = saved.get("conversation_id")
+        if trusted is None and watcher.get("mode") == "watch":
+            trusted = watcher.get("conversation_id")
+        candidates = []
+        no_project_ids = (None, "", "outside-of-project")
+        for item in inbox_conversations(rpc):
+            require(isinstance(item, dict) and isinstance(item.get("annotations", {}), dict), "Invalid conversation listing")
+            cid = item.get("id")
+            annotations = item.get("annotations", {})
+            metadata = item.get("metadata")
+            require(metadata is None or isinstance(metadata, dict), "Invalid conversation listing")
+            if (annotations.get("archived") or item.get("archived") or item.get("projectId") not in no_project_ids
+                    or (metadata or {}).get("projectId") not in no_project_ids):
+                continue
+            if annotations.get("title") == claim.INBOX_TITLE or cid == trusted:
+                require(maintenance.conversation_id(cid) and cid != headers["x-antigravity-csrf-token"]
+                        and cid not in candidates, "Invalid conversation listing")
+                candidates.append(cid)
+        choice = a.conversation_id or trusted
+        if a.conversation_id is not None:
+            require(a.conversation_id in candidates and (not trusted or choice == trusted),
+                    "Select the station's authorized Inbox from the preview")
+        targets = [choice] if a.archive_stale and choice in candidates else []
+        result = dict(action="recreate", apply=False, watcher=watcher, conversations=candidates, would_archive=targets)
+        if a.archive_stale and candidates and not choice:
+            return dict(result, action="select_inbox", guidance="确认所属站点后用 --conversation-id ID 选定旧 Inbox，或用 --no-archive-stale 保留。")
+        if not a.force and (saved.get("state") == "unconfirmed" or saved.get("state") == "created" and choice in candidates):
+            return dict(result, action="check_previous_activation", guidance="在宿主核对上次创建和启动回执；确认需要再次创建时使用 --force。")
+        if not a.apply:
+            return result
+        maintenance.atomic(binding, encode(dict(state="unconfirmed", conversation_id=choice)), private=True)
+        for cid in targets:
+            rpc("UpdateConversation", dict(conversationId=cid, annotations=dict(pinned=False, archived=True)))
+        activated = inbox_activate(a)
+        cid = activated["conversation_id"]
+        require(maintenance.conversation_id(cid), "Check new Inbox ID in the host before retrying")
+        maintenance.atomic(binding, encode(dict(state="created", conversation_id=cid)), private=True)
+        return dict(result, action="created", apply=True, archived=targets, conversation_id=cid, activation=activated,
+                    stop_previous_watcher=bool(watcher.get("process_alive")))
 
 
 def distinct_fields(pairs):
@@ -1404,6 +1587,13 @@ def cli():
     activate = inbox.add_parser("activate", allow_abbrev=False, help="Guide a visible Inbox; apply only after human confirmation")
     activate.add_argument("--harness", choices=sorted(HARNESSES), required=True)
     activate.add_argument("--apply", action="store_true", help="Confirm creating one new projectless Inbox and requesting pin and watch")
+    heal = inbox.add_parser("heal", allow_abbrev=False)
+    heal.add_argument("--harness", choices=sorted(HARNESSES), required=True)
+    heal.add_argument("--archive-stale", action=argparse.BooleanOptionalAction, default=True)
+    heal.add_argument("--conversation-id", help="Select an unbound Inbox after reviewing its ID")
+    heal.add_argument("--stale-seconds", type=float, default=90)
+    heal.add_argument("--force", action="store_true")
+    heal.add_argument("--apply", action="store_true")
     pin = inbox.add_parser("pin", allow_abbrev=False)
     pin.add_argument("--harness", choices=sorted(HARNESSES), required=True)
     pin.add_argument("--conversation-id")
@@ -1464,6 +1654,7 @@ def cli():
         s.add_argument("--limit", type=int, default=50)
         if name != "poll":
             s.add_argument("--interval", type=float, default=5)
+            s.add_argument("--max-transient-retries", type=int, default=0, help="Retry transient Hub reads; 0 waits indefinitely")
         if name == "watch":
             s.add_argument("--include-parked", action="store_true")
         if name == "daemon":
@@ -1491,6 +1682,8 @@ def cli():
     selection.add_argument("--create-project", action="store_true", help="Explicitly create the requested new project")
     d.add_argument("--dry-run", action="store_true")
     d.add_argument("--retry-confirmed-undelivered", action="store_true")
+    import dashboard
+    dashboard.arguments(sub)
     h = sub.add_parser("history")
     h.add_argument("--thread-id")
     h.add_argument("--message-id", help="Read one previously polled local record")
@@ -1502,6 +1695,9 @@ def cli():
 
 
 def main(a):
+    if a.cmd in ("dashboard", "board"):
+        import dashboard
+        return dashboard.run(Bus(a.config, inspect_only=True), a, check, channel)
     if a.cmd == "workspace":
         if a.action == "suggest":
             return maintenance.workspace_suggest()
@@ -1509,6 +1705,8 @@ def main(a):
     if a.cmd == "tunnel":
         return maintenance.tunnel(Bus(a.config, inspect_only=True), a)
     if a.cmd == "inbox":
+        if getattr(a, "action", None) == "heal":
+            return inbox_heal(a)
         if getattr(a, "action", None) == "activate":
             return inbox_activate(a)
         return inbox_pin(a)
@@ -1538,8 +1736,6 @@ def main(a):
               reader=a.cmd == "wait-reply")
     if a.cmd in ("project", "peer"):
         return bus.add_local(a)
-    if a.cmd in ("watch", "daemon") and isinstance(bus.transport, HttpHub):
-        bus.transport.read_delays = READ_DELAYS
     if a.cmd == "wait-reply":
         return bus.wait_reply(a)
     if a.cmd in ("invite", "enroll"):
@@ -1616,8 +1812,23 @@ def main(a):
         return bus.discard([a.id], a.reason, held_only=True)
     if a.cmd == "dispatch":
         return bus.deliver(a.id, a.dry_run, a.retry_confirmed_undelivered, target_project=a.target_project, create_project=a.create_project)
+    if a.cmd == "poll":
+        return receive(bus, a)
+    with Watcher(bus, a).running() as watcher:
+        if isinstance(bus.transport, HttpHub):
+            bus.transport.monitor_read = watcher.read
+        try:
+            return receive(bus, a, watcher)
+        finally:
+            if isinstance(bus.transport, HttpHub):
+                bus.transport.monitor_read = None
+
+
+def receive(bus, a, watcher=None):
     last_window_warning = None
     while True:
+        if watcher and watcher.error:
+            raise watcher.error
         if a.cmd == "daemon":
             enrollment.automatic(bus)
         if a.cmd in ("daemon", "watch"):
@@ -1669,7 +1880,7 @@ if __name__ == "__main__":
             print(prompt, flush=True)
         elif getattr(args, "prompt_only", False):
             print(result["prompt"], flush=True)
-        else:
+        elif result is not None:
             output(result)
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

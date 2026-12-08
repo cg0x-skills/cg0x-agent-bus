@@ -28,9 +28,9 @@ if "HttpHub" not in globals():
     from transports import HttpHub, LocalDir, NoRedirect, ReadDeadline, encode, http_json, loopback
 
 MAX_ZIP = 512 * 1024
-FILES = ("SKILL.md", "assets/config.example.json", "assets/hub_server.py",
+FILES = ("SKILL.md", "assets/config.example.json", "assets/hub_server.py", "assets/dashboard.html",
          "references/harness-adapters.md", "references/protocol.md", "scripts/bus.py",
-         "scripts/claim.py", "scripts/enrollment.py", "scripts/maintenance.py", "scripts/transports.py", "tests/test_bus.py")
+         "scripts/claim.py", "scripts/dashboard.py", "scripts/enrollment.py", "scripts/maintenance.py", "scripts/transports.py", "tests/test_bus.py")
 
 
 def need(ok, message):
@@ -398,7 +398,7 @@ def standby_guide(config, skill_root, *, created=False, harness=None):
         return dict(state="guidance_only", recommended_title=INBOX_TITLE, watch_argv=[], launch_prompt=guidance,
                     original_chat=INBOX_USAGE + "\n\n" + guidance + "下一步可手动查信，交付后按接单回执归档。" + SCOPE_GUIDE)
     posture = {
-        "antigravity": "用可唤醒本会话的异步后台 watch --interval 5，启动后结束回合，由退出通知唤醒。",
+        "antigravity": "用可唤醒本会话的异步后台 watch --interval 5，启动后结束回合。不设 NotificationTimeoutSeconds 或其他周期唤醒；断网时进程自行重连，收信后由退出通知唤醒，非零退出时报告故障。",
         "codex": "**保持当前回合阻塞在 watch --interval 5 工具调用内，零 token 等待 JSON。严禁用短 yield_time_ms 提前放回后台并结束回合。**",
     }.get(harness, "先核实宿主能力，确认退出可唤醒才用后台 watch，否则阻塞等待。两者均不可用时告知用户需要手动 poll。")
     launch = ("请先核实这份配置是否已有 watch 或 daemon，已有监听时复用。Antigravity 可先预演本机参数 "
@@ -490,7 +490,7 @@ def ssh_argv(args, host, port, *, platform=None, render=False):
     need(all(type(n) is int and 0 < n < 65536 for n in (port,args.remote_port,args.ssh_port)), "Invalid port")
     argv = ["ssh","-N","-T","-a","-x",
             "-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","ExitOnForwardFailure=yes",
-            "-o","ServerAliveInterval=20","-o","ServerAliveCountMax=3","-o","ControlMaster=no","-S","none",
+            "-o","ServerAliveInterval=10","-o","ServerAliveCountMax=3","-o","ControlMaster=no","-S","none",
             "-o","ForkAfterAuthentication=no","-o","ConnectTimeout=8","-p",str(args.ssh_port)]
     if args.ssh_key is not None:
         from pathlib import PureWindowsPath

@@ -4,7 +4,7 @@ import ast
 import base64
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.metadata
@@ -598,6 +598,9 @@ class WorkspaceTests(Fixture):
             self.assertIn(marker,doc["template"])
             self.assertIn("StrictHostKeyChecking=yes",doc["argv"])
             self.assertEqual(doc["argv"][-1],"station")
+            for flag in ("ServerAliveInterval=10", "ServerAliveCountMax=3"):
+                self.assertIn(flag,doc["argv"])
+                self.assertIn(flag,doc["template"] + doc.get("command",""))
             if platform == "windows":
                 self.assertIn("Get-NetIPAddress",doc["command"])
                 self.assertIn("-b",doc["argv"])
@@ -1684,7 +1687,7 @@ class AdapterTests(Fixture):
                  (error.URLError(socket.gaierror(socket.EAI_NONAME, "invalid host")), [], error.URLError)]
         cases.extend((RuntimeError("HTTP " + str(status)), [], RuntimeError) for status in (401, 403, 503))
         for name in ("watch", "daemon"):
-            args = argparse.Namespace(cmd=name, config=self.b.file, limit=1, interval=17, once=True)
+            args = argparse.Namespace(cmd=name, config=self.b.file, limit=1, interval=17, once=True, max_transient_retries=4)
             for failure, waits, exception in cases:
                 with self.subTest(name=name, error=str(failure)), patch.object(bus, "Bus", return_value=receiver), \
                      patch.object(time, "sleep") as sleep, patch.object(receiver.transport, "exchange", side_effect=failure) as get, \
@@ -1817,18 +1820,20 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "SKILL.md": "5fb5ba3090c75245d30dcc53a5bb6f7e366f346f3a6d84f96c74fd982b99f9aa",
+    "scripts/dashboard.py": "89c91b85748fc510257162f02e811a9cd97594288bd21e31d7ec7086ed2a87a7",
+    "assets/dashboard.html": "8a7f4e675105e12348066ff28cf97fbd2745566ba1523a44d980047f55ae7238",
+    "SKILL.md": "eb5929089837eacd6b04ab9a902549f9d1b06d10c2c659e1fc42d134dedd3eb4",
     "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "209f488bfefdb6aa33ce5be4493d5c0746d9868e2c7c87f5e0a4972541f5b24f",
-    "references/harness-adapters.md": "e222ba42c227870c1d6b8b227e7ae7c3fea9d4ebc5f1f4aa7ef7e56cc233db7b",
-    "scripts/bus.py": "2ab6411bfc8bd45fbe2b2746558f6ce4f05435046934d8eeb8f4228c0cab2440",
-    "scripts/transports.py": "3c0c169f3a415d77f9866c6455c62d26b1737a15ff24dd71c68c81264fa2d62a",
-    "scripts/claim.py": "b096a706ca9efca7573a9c0cf4103bc94e889be7b4ab7be2ee867ac2d575982f",
+    "references/protocol.md": "f613422f4951d7f70b3f30b8f0d207955047353f70a0bb4caca5ad4cfb3de652",
+    "references/harness-adapters.md": "c6fdd618bd68793eaabf6ac1ee2491f668394882b1bc59770d68d782e67f8e0a",
+    "scripts/bus.py": "49f0bbe1ddc293170f4d2ce7a52d58209551323664829e2d04d2b4343e72b6f0",
+    "scripts/transports.py": "823d209cca462973af306a9066ddc370a864e1c4460fcd4ef78269c656cc7abf",
+    "scripts/claim.py": "004b69486037504b5abd1098f65df48b6a404a439f908bef1513e79882628aee",
     "scripts/enrollment.py": "813be54d0d54d27c0ac84e4f8acc89377013beb723800a860089f383a59ccabc",
-    "scripts/maintenance.py": "d1d831a42f81152d5e5ff30cbed52ec31c56dac78092ddce63265ef4027584e9"
+    "scripts/maintenance.py": "91e077b15f57eda0c3355cc57638f27fb8eb9a5fcc881fc6bbe9fdfbad28b0de"
 }
-SELF_SEAL = "fdf1d948bc57855d79a859ce6550d0b43afd823f3fa257f5425454bf41cc5cbc"
+SELF_SEAL = "b2f56a46dd5f73a8478234edf045e2670f5c18137eed90d65f836b0a9004092d"
 
 
 def fingerprint(path, is_self=False):
@@ -2508,7 +2513,522 @@ $claimArgs = $request.argv
         self.assertEqual(row["payload"]["source"]["mode"], "embedded")
 
 
+class WatcherTests(Fixture):
+    def options(self, **changes):
+        args = dict(cmd="watch", config=self.b.file, interval=5, limit=10, harness="antigravity",
+                    stale_seconds=90, force=False, apply=False, archive_stale=True, conversation_id=None)
+        return argparse.Namespace(**dict(args, **changes))
+
+    def test_status_fresh_stale_dead_and_owner_cleanup(self):
+        absent = self.root / "missing"
+        self.assertEqual(bus.watcher_status(absent), {"alive":False,"state":"stopped"})
+        self.assertFalse(absent.exists())
+        path = self.b.state / "watcher.json"
+        with patch.dict(os.environ, ANTIGRAVITY_CONVERSATION_ID="fixture-inbox"):
+            watcher = bus.Watcher(self.b,self.options())
+            with watcher.running():
+                self.assertTrue(bus.watcher_status(self.b.state)["alive"])
+                self.assertEqual(bus.watcher_status(self.b.state)["conversation_id"], "fixture-inbox")
+                with self.assertRaises(ValueError), bus.Watcher(self.b,self.options()).running():
+                    pass
+                with patch.object(maintenance,"pid_exists",return_value=False):
+                    self.assertEqual(bus.watcher_status(self.b.state)["state"], "stale")
+                with patch.object(maintenance.time,"time",return_value=watcher.data["heartbeat_at"]+100):
+                    self.assertFalse(bus.watcher_status(self.b.state)["alive"])
+                watcher.beat(state="reconnecting", failures=2)
+                report = json.loads(run_cli(self.b.file,"board").stdout)["node"]["watcher"]
+                self.assertEqual((report["pid"],report["state"],report["alive"]), (os.getpid(),"reconnecting",True))
+                self.assertNotIn("conversation_id", report)
+                # A replaced owner's record must survive the older context's cleanup.
+                replacement = dict(watcher.data, started_at=watcher.data["started_at"]-1)
+                maintenance.atomic(path, transports.encode(replacement))
+            self.assertEqual(json.loads(path.read_bytes()),replacement)
+        path.unlink()
+        with self.assertRaises(SystemExit), bus.Watcher(self.b,self.options()).running():
+            bus.signal.raise_signal(bus.signal.SIGTERM)
+        self.assertFalse(path.exists())
+
+    def test_unlimited_get_retries_cap_transitions_and_heartbeat(self):
+        self.base["transport"] = dict(type="http-hub", url="http://localhost")
+        empty = {"items": [], "remaining": 0}
+        full = {"items": [{"id":"ok","channel":"bus:reviewer","payload":{},"reply_to":None}], "remaining":0}
+        with patch.dict(os.environ, HUB_TOKEN=self.token):
+            receiver = self.configure("reviewer")
+        for mode in ("watch","daemon"):
+            args = self.options(cmd=mode, once=False)
+            sleeps = []
+            def sleep(delay):
+                status = bus.watcher_status(receiver.state)
+                self.assertTrue(status["alive"])
+                self.assertEqual(status["mode"],mode)
+                if status["state"] == "watching":
+                    args.once = True
+                sleeps.append(delay)
+            errors, output = io.StringIO(), io.StringIO()
+            sequence = [error.URLError(TimeoutError())]*9 + [empty, ConnectionResetError(), full if mode=="watch" else empty]
+            with patch.object(bus,"Bus",return_value=receiver), patch.object(receiver.transport,"exchange",side_effect=sequence), patch.object(time,"sleep",sleep), redirect_stderr(errors), redirect_stdout(output):
+                result = bus.main(args)
+            self.assertEqual(result, full if mode=="watch" else {"processed":0})
+            self.assertEqual(output.getvalue(),"")
+            self.assertEqual(sleeps,[1,2,4,8,15,30,60,60,60,5,1])
+            states = [json.loads(line) for line in errors.getvalue().splitlines()]
+            self.assertEqual([s["transport_state"] for s in states], ["disconnected","reconnected"]*2)
+            self.assertEqual([s["failures"] for s in states if "failures" in s], [9,1])
+            self.assertFalse((receiver.state/"watcher.json").exists())
+
+    def test_heal_preview_healthy_force_and_renamed_session(self):
+        args = self.options()
+        csrf = self.token
+        calls = []
+        def rpc(url,headers,data,**kwargs):
+            method=url.rsplit("/",1)[-1]
+            calls.append((method,data))
+            if method=="ListConversations":
+                return {"conversations":[{"id":"old","annotations":{"title":"renamed"}},
+                        {"id":"unrelated","annotations":{"title":claim.INBOX_TITLE}}]}
+            if method=="CreateConversation":
+                self.assertIn("NotificationTimeoutSeconds",data["prompt"][0]["text"])
+                return {"conversation":{"id":"new"}}
+            return {}
+        with patch.dict(os.environ,ANTIGRAVITY_CONVERSATION_ID="old",ANTIGRAVITY_LS_ADDRESS="localhost:8765",ANTIGRAVITY_CSRF_TOKEN=csrf), patch.object(bus,"http_json",side_effect=rpc):
+            with bus.Watcher(self.b,args).running():
+                self.assertEqual(bus.inbox_heal(self.options(apply=True))["action"],"healthy_noop")
+                self.assertFalse(calls)
+                preview=bus.inbox_heal(self.options(force=True))
+                self.assertEqual(preview["would_archive"],["old"])
+                self.assertEqual([c[0] for c in calls],["ListConversations"])
+            before={f:f.read_bytes() for f in self.b.state.iterdir() if f.is_file()}
+            self.assertEqual(bus.inbox_heal(args)["would_archive"],["old"])
+            self.assertEqual(before,{f:f.read_bytes() for f in self.b.state.iterdir() if f.is_file()})
+            result=bus.inbox_heal(self.options(apply=True))
+        self.assertEqual(calls[-2], ("UpdateConversation",dict(conversationId="old",annotations=dict(pinned=False,archived=True))))
+        self.assertEqual((result["archived"],result["conversation_id"]),(["old"],"new"))
+        self.assertEqual(result["activation"]["watch_status"],"unverified")
+        self.assertNotIn(csrf,json.dumps(result))
+
+    def test_heal_second_page_and_project_metadata(self):
+        title = {"title": claim.INBOX_TITLE}
+        first = {"conversations": [{"id": "top", "projectId": "work", "annotations": title},
+                                   {"id": "nested", "metadata": {"projectId": "work"}, "annotations": title}],
+                 "nextPageToken": "opaque-2"}
+        second = {"conversations": [{"id": "target", "metadata": None, "annotations": title}],
+                  "nextPageToken": ""}
+        host = {"ANTIGRAVITY_LS_ADDRESS": "localhost:8765", "ANTIGRAVITY_CSRF_TOKEN": self.token}
+        with patch.dict(os.environ, host), patch.object(bus, "http_json", side_effect=[first, second]) as rpc:
+            result = bus.inbox_heal(self.options(conversation_id="target"))
+        self.assertEqual(result["conversations"], ["target"])
+        self.assertEqual(result["would_archive"], ["target"])
+        request = {"pageSize": 100, "includeArchived": False}
+        self.assertEqual([call.args[2] for call in rpc.call_args_list], [request, dict(request, pageToken="opaque-2")])
+
+    def test_heal_outside_of_project_preview_and_archive(self):
+        title = {"title": claim.INBOX_TITLE}
+        outside = "outside-of-project"
+        project = str(uuid.uuid4())
+        def conversation(cid, top, nested):
+            return dict(id=cid, annotations=title, projectId=top, metadata={"projectId": nested})
+        listing = {"conversations": [conversation("target", None, outside), conversation("free", outside, ""),
+                                     conversation("work", outside, project), conversation("work-top", project, outside),
+                                     conversation("unknown", None, "Outside-of-project"), conversation("invalid", False, None)]}
+        args = self.options(force=True, conversation_id="target")
+        host = {"ANTIGRAVITY_LS_ADDRESS": "localhost:8765", "ANTIGRAVITY_CSRF_TOKEN": self.token}
+        with patch.dict(os.environ, host), patch.object(bus, "http_json", side_effect=[
+                listing, listing, {}, {"conversation": {"id": "replacement"}}]) as rpc:
+            preview = bus.inbox_heal(args)
+            self.assertEqual(preview["conversations"], ["target", "free"])
+            self.assertEqual(preview["would_archive"], ["target"])
+            self.assertEqual(rpc.call_count, 1)
+            args.apply = True
+            self.assertEqual(bus.inbox_heal(args)["archived"], ["target"])
+            self.assertEqual([call.args[0].rsplit("/", 1)[1] for call in rpc.call_args_list],
+                             ["ListConversations", "ListConversations", "UpdateConversation", "CreateConversation"])
+            self.assertEqual(rpc.call_args_list[2].args[2], dict(conversationId="target", annotations=dict(pinned=False, archived=True)))
+
+    def test_heal_incomplete_listing_never_changes_host(self):
+        host = {"ANTIGRAVITY_LS_ADDRESS": "localhost:8765", "ANTIGRAVITY_CSRF_TOKEN": self.token}
+        match = {"id": "target", "annotations": {"title": claim.INBOX_TITLE}}
+        for cursors in (["again", "again"], [str(n) for n in range(20)]):
+            pages = [{"conversations": [match] if i in (0, len(cursors)-1) else [], "nextPageToken": token}
+                     for i, token in enumerate(cursors)]
+            with patch.dict(os.environ, host), patch.object(bus, "http_json", side_effect=pages) as rpc:
+                with self.assertRaisesRegex(ValueError, "Inspect the complete authorized conversation list"):
+                    bus.inbox_heal(self.options(apply=True, conversation_id="target"))
+            self.assertEqual(len(rpc.call_args_list), len(pages))
+            self.assertTrue(all(call.args[0].endswith("/ListConversations") for call in rpc.call_args_list))
+            self.assertFalse(bus.inbox_binding(self.b).exists())
+        pages[-1] = {"conversations": []}
+        with patch.dict(os.environ, host), patch.object(bus, "http_json", side_effect=pages):
+            self.assertEqual(bus.inbox_heal(self.options(conversation_id="target"))["would_archive"], ["target"])
+
+    def test_heal_keeps_unbound_sessions_and_uncertain_creation(self):
+        host = {"ANTIGRAVITY_LS_ADDRESS":"localhost:8765","ANTIGRAVITY_CSRF_TOKEN":self.token}
+        listing = {"conversations":[{"id":"candidate","annotations":{"title":claim.INBOX_TITLE}}]}
+        with patch.dict(os.environ,host), patch.object(bus,"http_json", side_effect=[listing,listing,TimeoutError(),listing]) as rpc:
+            result = bus.inbox_heal(self.options(apply=True))
+            self.assertEqual(result["action"],"select_inbox")
+            self.assertEqual(result["would_archive"],[])
+            with self.assertRaises(ValueError):
+                bus.inbox_heal(self.options(apply=True,archive_stale=False))
+            self.assertEqual(bus.inbox_heal(self.options(apply=True,archive_stale=False))["action"], "check_previous_activation")
+            self.assertEqual(sum(c.args[0].endswith("CreateConversation") for c in rpc.call_args_list),1)
+        guide = claim.standby_guide(self.b.file, ROOT, harness="antigravity")
+        self.assertIn("不设 NotificationTimeoutSeconds", guide["launch_prompt"])
+
+
+class DashboardTests(Fixture):
+    def board(self, *args):
+        proc = run_cli(self.b.file, "board", *args, timeout=35)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def message(self, kind="task", parent=None, **fields):
+        post = self.b.transport.post
+        value = dict(version=1, message_id=str(uuid.uuid4()), thread_id=str(uuid.uuid4()),
+                     project="example", kind=kind, operation="review", body="Example", artifact_ref=None,
+                     hop=0, max_hops=8, **{"from":"planner", "to":"reviewer"})
+        if parent:
+            value.update(thread_id=parent[1]["thread_id"], hop=parent[1]["hop"]+1,
+                         **{"from":parent[1]["to"], "to":parent[1]["from"]})
+        value.update(fields)
+        bus.check(value)
+        return post(bus.channel(value["to"]), value, parent[0] if parent else None)["id"], value
+
+    def test_states_cycles_local_evidence_and_filters(self):
+        pending = self.message()
+        progress = self.message()
+        self.b.transport.ack([progress[0]])
+        parked = self.message()
+        done = self.message()
+        completed = self.message("done", done, artifact_ref="result.zip")
+        renewed = self.message("task", completed, rework_of=completed[1]["message_id"])
+        self.message("done", done)  # Delayed receipt for the superseded task.
+        question = self.message("question")
+        self.message("answer", question, artifact_ref="answer.txt")
+        fyi = self.message("fyi")
+        archived = self.message("fyi")
+        self.b.transport.ack([archived[0]])
+        denied = self.message()
+        self.message("blocked", denied, feedback=dict(reason="protected_effect", safety_effect="git-push",
+                     origin_id=denied[1]["message_id"], origin_sender="planner"))
+        with closing(self.b.connect()) as db, db:
+            db.execute("INSERT INTO parked VALUES (?,?,?)", (parked[0], "Needs operator", time.time()))
+            db.execute("INSERT INTO discarded VALUES (?,?,?)", (fyi[0], "Reviewed", time.time()))
+            db.execute("INSERT INTO handoffs VALUES (?,?,?,?)", (progress[1]["message_id"], "fixture", b"{}", "accepted"))
+        original = {p:p.read_bytes() for p in (self.b.db, self.b.transport.db, self.b.file)}
+        result = self.board()
+        self.assertEqual(original, {p:p.read_bytes() for p in original})
+        self.assertEqual(result["counts"], dict(total=8,pending=2,in_progress=1,blocked=2,done=3))
+        items = {o["active_id"]:o for o in result["orders"]}
+        self.assertEqual(items[renewed[0]]["status"], "pending")
+        self.assertEqual(len(items[renewed[0]]["timeline"]), 4)
+        self.assertEqual(items[parked[0]]["stuck_reason"], "Needs operator")
+        self.assertEqual(items[denied[0]]["safety_effect"], "git-push")
+        self.assertEqual(items[question[0]]["artifact_ref"], "answer.txt")
+        self.assertEqual(items[progress[0]]["timeline"][0]["handoff_receipt"], "accepted")
+        self.assertEqual(items[fyi[0]]["timeline"][0]["local_discarded"]["reason"], "Reviewed")
+        self.assertEqual({o["active_id"] for o in self.board("--agent","reviewer","--status","pending")["orders"]},
+                         {renewed[0],pending[0]})
+        self.assertFalse(self.board("--agent","unseen")["orders"])
+
+    def test_old_pending_and_clipped_history_and_invalid_rows(self):
+        oldest = self.message()
+        recent = [self.message("fyi")[0] for _ in range(201)]
+        self.b.transport.ack(recent)
+        invalid = self.b.transport.post("bus:reviewer", {}, None)["id"]
+        with closing(self.b.transport.connect()) as conn, conn:
+            conn.execute("UPDATE messages SET payload=? WHERE id=?", ("{",invalid))
+        self.b.transport.post("bus:enroll:sample", {"type":"enroll_invite"}, None)
+        self.b.transport.post("bus:reviewer", {"type":"enroll_ping"}, None)
+        result = self.board()
+        self.assertIn(oldest[0], [o["active_id"] for o in result["orders"]])
+        self.assertEqual(result["counts"]["total"], 199)
+        self.assertEqual(len(result["warnings"]), 2)
+        self.assertTrue(result["node"]["transport_health"]["ok"])
+        for _ in range(200):
+            self.message()
+        self.assertTrue(any("200" in w for w in self.board()["warnings"]))
+
+    def test_concurrent_sqlite_reads_follow_locks_and_preserve_dormant_wal(self):
+        self.message()
+        with closing(self.b.transport.connect()) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            self.assertFalse(self.board()["node"]["transport_health"]["ok"])
+            db.rollback()
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            db.execute("SELECT count(*) FROM messages").fetchone()
+            self.assertEqual(self.board()["counts"]["pending"], 1)
+        paths = {p:p.read_bytes() for p in self.b.transport.db.parent.iterdir()}
+        self.assertFalse(self.board()["node"]["transport_health"]["ok"])
+        self.assertEqual(paths, {p:p.read_bytes() for p in self.b.transport.db.parent.iterdir()})
+
+    def test_relay_read_only_registered_channels(self):
+        import dashboard
+        rid, payload = self.message()
+        calls = []
+        def read(method, *args):
+            calls.append((method, args))
+            if method == "list":
+                if args[-1] == bus.channel("reviewer"):
+                    return [dict(kind="work", id=rid, created=10)]
+                return []
+            self.assertEqual((method, args), ("read", (rid,)))
+            return dict(payload=payload, reply_to=None)
+        self.b.cfg["transport"] = dict(type="agent-relay",script=str(ROOT / "scripts/bus.py"))
+        with patch.object(transports.AgentRelay, "run", side_effect=read):
+            result = dashboard.aggregate(self.b, bus.check, bus.channel)
+        self.assertEqual(result["counts"]["pending"], 1)
+        self.assertEqual(sum(name == "read" for name, _ in calls), 1)
+        self.assertEqual({args[-1] for name,args in calls if name == "list"}, {bus.channel(p) for p in self.b.peers})
+
+    def test_fresh_config_cli_reads_without_creating_state(self):
+        cfg = dict(self.b.cfg, state_dir="absent-state", transport=dict(type="local-dir", directory="absent-queue"))
+        self.b.file.write_bytes(transports.encode(cfg))
+        before = set(self.root.rglob("*"))
+        self.assertEqual(self.board()["counts"]["total"], 0)
+        self.assertEqual(set(self.root.rglob("*")), before)
+        self.assertNotEqual(run_cli(self.b.file, "board", "--limit", "201").returncode, 0)
+        self.assertNotEqual(run_cli(self.b.file, "dashboard", "--host", "example.invalid").returncode, 0)
+
+    def test_http_registered_channel_windows_and_parallel_bound(self):
+        import dashboard
+        self.b.cfg["transport"] = dict(type="http-hub", url="https://example.invalid", token_env="BOARD_TEST_KEY")
+        self.b.peers.update({"worker-a", "worker-b"})
+        names = sorted(bus.channel(peer) for peer in self.b.peers)
+        lock, four_readers = threading.Lock(), threading.Event()
+        calls, clients = [], {}
+        active = peak = 0
+        def history(client, *, channel, status, order, limit):
+            nonlocal active, peak
+            with lock:
+                calls.append((channel,status,order,limit))
+                self.assertIs(clients.setdefault(channel,client), client)
+                active += 1
+                peak = max(peak,active)
+                if active == 4:
+                    four_readers.set()
+            try:
+                self.assertTrue(four_readers.wait(5))
+                return {"items": [dict(channel=channel)] * (limit if channel == names[0] else 1)}
+            finally:
+                with lock:
+                    active -= 1
+        warnings = []
+        with patch.dict(os.environ, BOARD_TEST_KEY=self.token), patch.object(transports.HttpHub,"health",return_value={"ok":True}), patch.object(transports.HttpHub,"history",history):
+            rows, health = dashboard.read_windows(self.b,bus.channel,2,warnings)
+        self.assertTrue(health["ok"])
+        self.assertEqual(peak, 4)
+        self.assertEqual(len(set(clients.values())), len(names))
+        self.assertCountEqual(calls, [(name,"all","desc",2) for name in names]+[(names[0],"pending","asc",200)])
+        self.assertEqual(len(rows), 202+len(names)-1)
+        self.assertEqual(len(warnings), 2)
+
+    def test_loopback_reads_in_peer_order_on_calling_thread(self):
+        import dashboard
+        expected = [bus.channel(p) for p in sorted(self.b.peers)]
+        for host in ("localhost", "127.0.0.1", "[::1]"):
+            self.b.cfg["transport"] = dict(type="http-hub", url="http://" + host, token_env="BOARD_TEST_KEY")
+            calls = []
+            def history(client, *, channel, **kwargs):
+                self.assertEqual(client.read_delays, (1, 2))
+                calls.append((channel, threading.get_ident()))
+                return {"items": []}
+            with patch.dict(os.environ, BOARD_TEST_KEY=self.token), patch.object(transports.HttpHub,"health",return_value={"ok":True}), patch.object(transports.HttpHub,"history",history):
+                self.assertEqual(dashboard.read_windows(self.b,bus.channel,2,[]), ([], {"ok":True}))
+            self.assertEqual(calls, [(name, threading.get_ident()) for name in expected])
+
+    def test_dashboard_transient_health_and_history_retry(self):
+        import dashboard
+        self.b.cfg["transport"] = dict(type="http-hub", url="http://localhost", token_env="BOARD_TEST_KEY")
+        names = [bus.channel(p) for p in sorted(self.b.peers)]
+        attempts = {}
+        def exchange(client, url, headers):
+            parts = parse.urlsplit(url)
+            key = parse.parse_qs(parts.query).get("channel", ["health"])[0]
+            attempts[key] = attempts.get(key, 0) + 1
+            if key in ("health", names[0]) and attempts[key] <= 2:
+                raise TimeoutError()
+            if key == "health":
+                return dict(ok=True, token_configured=True, protected_prefixes=["bus:"])
+            return {"items":[]}
+        with patch.dict(os.environ, BOARD_TEST_KEY=self.token), patch.object(transports.HttpHub,"exchange",exchange), patch.object(transports.time,"sleep") as sleep:
+            warnings = []
+            self.assertEqual(dashboard.read_windows(self.b,bus.channel,20,warnings), ([], {"ok":True}))
+        self.assertFalse(warnings)
+        self.assertEqual(attempts, {"health":3, **{name:3 if name == names[0] else 1 for name in names}})
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1,2,1,2])
+        self.assertEqual(transports.HttpHub.read_delays, ())
+
+    def test_partial_all_and_health_failure(self):
+        import dashboard
+        rid, _ = self.message()
+        items = self.b.transport.history(channel=bus.channel("reviewer"))["items"]
+        for url in ("http://localhost","https://example.invalid"):
+            self.b.cfg["transport"] = dict(type="http-hub", url=url, token_env="BOARD_TEST_KEY")
+            def history(*, channel, **kwargs):
+                if channel == bus.channel("human"):
+                    raise RuntimeError(self.token)
+                return {"items": items if channel == bus.channel("reviewer") else []}
+            with patch.dict(os.environ, BOARD_TEST_KEY=self.token), patch.object(transports.HttpHub,"health",return_value={"ok":True}) as health, patch.object(transports.HttpHub,"history",side_effect=history) as reads:
+                def board():
+                    return dashboard.aggregate(self.b,bus.check,bus.channel)
+                partial = board()
+                self.assertTrue(partial["node"]["transport_health"]["ok"])
+                self.assertEqual([o["active_id"] for o in partial["orders"]], [rid])
+                self.assertEqual(partial["warnings"], ["部分频道读取失败（bus:inbox:human），以下仅展示已读取频道。"])
+                self.assertNotIn(self.token, json.dumps(partial))
+                reads.side_effect = TimeoutError()
+                failed = board()
+                self.assertFalse(failed["node"]["transport_health"]["ok"])
+                self.assertEqual(failed["orders"], [])
+                reads.reset_mock()
+                health.return_value = {"ok":False}
+                self.assertFalse(board()["node"]["transport_health"]["ok"])
+                reads.assert_not_called()
+
+    def test_sql_skips_invites_before_decode_and_only_reads_full_windows_twice(self):
+        import dashboard
+        self.b.transport.post("bus:enroll:sample", {"type":"enroll_invite","content":"x"*204800}, None)
+        self.message()
+        decoded, queries = [], []
+        decode = dashboard.LocalHistory.decode
+        select = dashboard.LocalHistory.business_history
+        def observe(row):
+            decoded.append(row["channel"])
+            return decode(row)
+        def trace(reader, **params):
+            queries.append(params)
+            return select(reader, **params)
+        with patch.object(dashboard.LocalHistory,"decode",staticmethod(observe)), patch.object(dashboard.LocalHistory,"business_history",trace):
+            warnings = []
+            dashboard.read_windows(self.b,bus.channel,2,warnings)
+            self.assertFalse(warnings)
+            self.assertEqual(decoded, [bus.channel("reviewer")])
+            self.assertEqual(queries, [dict(status="all",order="desc",limit=2)])
+            self.message()
+            dashboard.read_windows(self.b,bus.channel,2,warnings)
+            self.assertEqual(queries[1:], [dict(status="all",order="desc",limit=2),dict(status="pending",order="asc",limit=200)])
+            self.assertEqual(set(decoded), {bus.channel("reviewer")})
+            self.assertEqual(len(warnings), 1)
+
+    def test_dashboard_loading_and_completion_scheduled_refresh(self):
+        import dashboard
+        page = dashboard.page().decode("utf8")
+        start = page.index("async function refresh()")
+        request = page.index('await fetch("/api/board"',start)
+        finish = page.index("}finally{",request)
+        self.assertIn("正在读取站内工单...", page[start:request])
+        self.assertIn('button.textContent="刷新中..."', page[start:request])
+        self.assertIn("button.disabled=true", page[start:request])
+        self.assertIn("button.disabled=false", page[finish:])
+        self.assertIn("scheduleRefresh();", page[finish:])
+        self.assertIn("setTimeout(refresh,", page)
+        self.assertNotIn("setInterval(", page)
+
+    def test_http_hub_snapshot_and_offline(self):
+        with self.service(self.token) as url, patch.dict(os.environ, TEST_DASHBOARD_KEY=self.token):
+            self.base["transport"] = dict(type="http-hub", url=url, token_env="TEST_DASHBOARD_KEY")
+            self.b = self.configure("reviewer")
+            text = "原样 </script> < > & \u2028 \u2029"
+            self.message(body=text)
+            data = self.board()
+            self.assertTrue(data["node"]["transport_health"]["ok"])
+            self.assertEqual(data["orders"][0]["body"], text)
+            path = self.root / "offline.html"
+            receipt = run_cli(self.b.file, "dashboard", "--snapshot", path)
+            self.assertEqual(json.loads(receipt.stdout)["counts"], data["counts"])
+            html = path.read_text(encoding="utf8")
+            marker = '<script type="application/json" id="bus-snapshot-data">'
+            embedded = html.split(marker)[1].split("</script>")[0]
+            self.assertEqual(json.loads(embedded)["orders"][0]["body"], text)
+            self.assertFalse(any(c in embedded for c in "<>&\u2028\u2029"))
+            self.assertNotIn(self.token, html)
+            self.assertNotIn("TEST_DASHBOARD_KEY", html)
+            self.assertIn('name="bus-dashboard-token" content=""', html)
+            self.assertNotEqual(run_cli(self.b.file, "dashboard", "--snapshot", path).returncode, 0)
+        with patch.dict(os.environ, TEST_DASHBOARD_KEY=self.token):
+            offline = self.board()
+            self.assertFalse(offline["node"]["transport_health"]["ok"])
+            self.assertTrue(offline["warnings"])
+            self.assertEqual(offline["orders"], [])
+
+    def test_live_server_loopback_token_headers_and_offline(self):
+        from http.client import HTTPConnection
+        self.b.cfg["transport"] = dict(type="http-hub",url="http://localhost",token_env="ABSENT_BOARD_KEY")
+        self.b.file.write_bytes(transports.encode(self.b.cfg))
+        proc = subprocess.Popen([sys.executable,"-B","-X","utf8",str(ROOT/"scripts/bus.py"),"--config",str(self.b.file),
+                                 "dashboard"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,stdin=subprocess.DEVNULL)
+        try:
+            info = json.loads(proc.stdout.readline())
+            self.assertTrue(info["read_only"])
+            def get(path, **headers):
+                conn = HTTPConnection(info["host"], info["port"], timeout=5)
+                try:
+                    conn.request("GET", path, headers=headers)
+                    res = conn.getresponse()
+                    self.assertIsNone(res.getheader("Access-Control-Allow-Origin"))
+                    self.assertEqual(res.getheader("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(res.getheader("Cache-Control"), "no-store")
+                    self.assertIn("frame-ancestors 'none'", res.getheader("Content-Security-Policy"))
+                    return res.status, res.read().decode("utf8")
+                finally:
+                    conn.close()
+            status, html = get("/")
+            self.assertEqual(status, 200)
+            token = html.split('name="bus-dashboard-token" content="')[1].split('"')[0]
+            self.assertEqual(len(bytes.fromhex(token)), 32)
+            api = "/api/board"
+            auth = {"X-Dashboard-Token":token}
+            self.assertEqual(get(api)[0], 403)
+            self.assertEqual(get(api, **{"X-Dashboard-Token":"wrong"})[0], 403)
+            for path in ("/", api):
+                self.assertEqual(get(path, Host="example.invalid", **auth)[0], 403)
+                self.assertEqual(get(path, **auth, **{"Sec-Fetch-Site":"cross-site"})[0], 403)
+            self.assertEqual(get(api+"?limit=0", **auth)[0], 400)
+            status, body = get(api+"?limit=1&status=pending&agent=reviewer", **auth, **{"Sec-Fetch-Site":"same-origin"})
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(body)["node"]["transport_health"]["ok"])
+            self.assertEqual(json.loads(body)["node"]["watcher"], {"alive":False,"state":"stopped"})
+            for badge in ("● 守信中", "● 重连中", "● 守信已停"):
+                self.assertIn(badge, html)
+            self.assertNotIn(token, body)
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=5)
+
+
 class MaintenanceTests(Fixture):
+    def test_v44_r2_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V44_R2_ZIP", "a712a16bf9dc7e57d36af5d8e5f479a0c8bccb1710496278e0754bce33e799fe",
+                            "81e4d2b555e9ed0b666277cc7112075d6daa938395a3a726097dd4746a9dd177", claim.FILES)
+
+    def test_v44_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V44_ZIP", "4e9bd05854db68b04de8c918a79b45653cceefa0871ff3e50b1965333148dbed",
+                            "1be5ff7ff92ae09bba65059c80c2f337336583e678928e1c592d336263ed8886", claim.FILES)
+
+    def test_r3_dashboard_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_DASHBOARD_R3_ZIP", "22e97ed8fa7efb11ebde9902083bcd53026fb7c97c11374e0266e49d913b4ae4",
+                            "203c2a0b6c67d2f39a7d8bc5ead2c2658f4ff2775a51bdc7514ff6ac4580f0f3", claim.FILES)
+
+    def test_second_dashboard_release_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_DASHBOARD_R2_ZIP", "2d543e4bb2190aa099805980fca4ef553126998859dc02adaafbe56867ffa6b9",
+                            "b5b2fb2d1aef51989d814be32e0a571510722a37b7e25c757ee9d6962164c174", claim.FILES)
+
+    def test_first_dashboard_release_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_DASHBOARD_ZIP", "2fc9852e421adb0db6cc15466d3f7e2612e4c70c34b3c0c3734032288dc37f94",
+                            "292b1c82c1caa5274b45af33d884200210e58f930c3d581adaaa0b7adc19fe26", claim.FILES)
+
+    def test_v42_upgrade_preserves_install_config_key_and_ledger(self):
+        self.task()
+        key = self.root / "station.key"
+        transports.ensure_token(key, self.token)
+        before = {p: p.read_bytes() for p in (key, self.b.db, self.a.db, self.a.file, self.b.file)}
+        with closing(self.b.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0], 10)
+            self.assertGreater(db.execute("SELECT count(*) FROM observed").fetchone()[0], 0)
+        self.verify_upgrade("AGENT_BUS_TEST_V42_ZIP", "cb6ad529632efea1f2e47b0072e2b8e834cc76316d305be18f751f45a7328210",
+                            "11d2516b34c56523da8286d2070d803cc3d5d7d996bf90f77891822fbca8b476")
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+
     def test_v41_upgrade_preserves_install_and_config(self):
         self.verify_upgrade("AGENT_BUS_TEST_V41_ZIP", "8c15c2a4faef65ea4cc4986fd843ea37ba3de1b4257068f84ade3b25a07047c0",
                             "ab8906db04d8b8f865ca024ab16c224131fdbe68046468739e389609a6103d51")
@@ -2526,13 +3046,13 @@ class MaintenanceTests(Fixture):
         self.verify_upgrade("AGENT_BUS_TEST_V321_ZIP", "90b4ff53bcb99d7bbcd9e55162e5c6635a488acd87be1157dd33f6a529acd779",
                             "6ae72bea43518a2c371b4add8392e8fca8a8533d8e0d0eb470a7dc8f800143d4")
 
-    def verify_upgrade(self, fixture, digest, archive_hash):
+    def verify_upgrade(self, fixture, digest, archive_hash, members=maintenance.LEGACY_11_FILES):
         self.assertIn(digest, maintenance.PREVIOUS_TREES)
         previous = os.environ.get(fixture)
         if previous:
             raw = Path(previous).read_bytes()
             self.assertEqual(claim.sha(raw), archive_hash)
-            old = claim.archive_files(raw)
+            old = claim.archive_files(raw, members)
             self.assertEqual(maintenance.tree_digest(old),digest)
             current = enrollment.audited_files()
             target = self.root / "skills" / "cg0x-agent-bus"
@@ -2579,11 +3099,11 @@ class MaintenanceTests(Fixture):
         data = enrollment.audited_files()
         new = self.root / "new.zip"
         new.write_bytes(enrollment.pack(data))
-        legacy = {k:v for k,v in data.items() if k != "scripts/maintenance.py"}
+        legacy = {k:v for k,v in data.items() if k in maintenance.BASE_FILES}
         legacy["SKILL.md"] += b"\n"
         previous = self.root / "old.zip"
         target = self.root / "installed" / "cg0x-agent-bus"
-        with zipfile.ZipFile(previous, "w") as z:
+        with zipfile.ZipFile(previous, "w", zipfile.ZIP_DEFLATED) as z:
             for k,v in legacy.items():
                 z.writestr(k,v)
                 maintenance.atomic(target / k, v)
@@ -3218,7 +3738,7 @@ class DistributionTests(unittest.TestCase):
                         continue
                     origin = Path(spec.origin).resolve()
                     if origin in [(ROOT / k).resolve() for k in ("scripts/bus.py", "scripts/transports.py", "scripts/claim.py", "scripts/enrollment.py",
-                                                                  "scripts/maintenance.py", "assets/hub_server.py")]:
+                                                                  "scripts/maintenance.py", "scripts/dashboard.py", "assets/hub_server.py")]:
                         continue
                     native_stdlib = (os.name == "nt" and origin.parent == (Path(sys.base_exec_prefix) / "DLLs").resolve()
                                      and any(origin.name == name.split(".")[0] + ext
