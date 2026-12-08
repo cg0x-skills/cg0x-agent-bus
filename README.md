@@ -29,7 +29,7 @@ macOS 或 Linux 上可将 `python` 换成 `python3`。也可让支持技能的�
 
 ## 登记可接单的工作区
 
-安装收尾运行 `workspace suggest` 查看本机候选目录。在 `workspace scope` 中选择允许访问的根目录、发件人和操作，先加 `--dry-run` 查看，再用 `--apply` 保存。新作用域默认提供只读评审 `review` 和常规开发 `implement`；已有授权保留原设置。只需要评审时显式选 `--operation review`。修改凭据、删除数据、公开外发等动作仍由人类单独决定。[工作区权限](references/protocol.md)
+安装收尾运行 `workspace suggest` 查看本机候选目录。在 `workspace scope` 中选择允许访问的根目录、发件人和操作，先加 `--dry-run` 查看，再用 `--apply` 保存。新作用域默认提供只读评审 `review` 和常规开发 `implement`；已有授权保留原设置。只需要评审时显式选 `--operation review`。在已授权的 `implement` 范围内可重构仓内代码、精简文档、清理当前任务自建临时目录。不可逆删除用户或生产数据、删除外部素材、越界写入、修改凭据及公开外发需暂停并向项目操作员报 `blocked`。[工作区权限](references/protocol.md)
 
 精确命中本机项目时，Inbox 直接转交。项目名有出入时，`dispatch ID --dry-run` 会列出授权根目录下的候选。结合项目名和正文能确定唯一目标时，用 `dispatch ID --target-project ALIAS` 转投已有工程；仍有歧义时暂存，并向负责人回报可共享的候选别名。只有任务明确要求新建且本机允许时，才用 `dispatch ID --create-project` 建目录。项目聊天回执省略 `--project` 即可继承原信项目。
 
@@ -41,13 +41,13 @@ Inbox 暂时无法转交时，用 `park ID --reason 原因` 暂存并继续监�
 
 ## 在派单聊天里等回执
 
-Master 用一次命令发单并等待。把示例中的配置、收件人和项目换成已登记的值。
+主节点（Master Node）的发件会话（Sender）用一次命令发单并等候回执。工作节点（Worker Node）采用带头值守时，由独立传达室（Mailroom）转交给登记项目的执行会话（Executor）。Executor 直接关联原单回报。把示例中的配置、收件人和项目换成已登记的值。
 
 ```sh
 python -I -B -X utf8 scripts/bus.py --config CONFIG send --to reviewer --project example --operation review --body "核对项目说明" --wait-reply
 ```
 
-发送成功时，stderr 立即给出传输 ID 和线程 ID。进程随后只读查询历史，Inbox 已归档的回执也能读到。默认每 5 秒查询一次，等待期间无需模型轮询；宿主是否自动唤醒取决于它的退出通知或阻塞等待能力。收到回执或超时后，stdout 输出一份 JSON。若收到 `blocked`，处理完阻塞后可从该回执继续等待，无需重发任务。
+发送成功时，stderr 立即给出传输 ID 和线程 ID。进程随后只读查询历史，Inbox 已归档的回执也能读到。默认每 5 秒查询一次，等待上限默认为 8 小时（28800 秒）。发单时可用 `--wait-timeout`、续等时可用 `--timeout` 覆盖，最长 24 小时（86400 秒）。等待期间无需模型轮询；宿主是否自动唤醒取决于它的退出通知或阻塞等待能力。收到回执或超时后，stdout 输出一份 JSON。若收到 `blocked`，处理完阻塞后可从该回执继续等待，无需重发任务。
 
 ```sh
 python -I -B -X utf8 scripts/bus.py --config CONFIG wait-reply --reply-to TASK_ID --after-id BLOCKED_ID

@@ -25,6 +25,7 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "8c15c2a4faef65ea4cc4986fd843ea37ba3de1b4257068f84ade3b25a07047c0",
     "533f2041291714ddd1824a0499841550c5c815c65f227e4370b47f2f0a90e4f3",
     "90b4ff53bcb99d7bbcd9e55162e5c6635a488acd87be1157dd33f6a529acd779",
     "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab",
@@ -182,6 +183,10 @@ def operation_instruction(name):
     if name == "implement":
         return ("Implement approved routine code changes, refactoring, migration scripts, isolated tests, "
                 "documentation and paired private Agent Relay delivery within the authorized workspace. "
+                "This includes refactoring Git-tracked code, rewriting or shortening Markdown (including DECISION.MD), "
+                "and cleaning temporary directories created by this task within its grant. Preserve unrelated edits and data. "
+                "Use delete-data for irreversible deletion of user data, production databases or external assets/files, "
+                "or unversioned deletion outside the authorized workspace. "
                 "Stop and report blocked before git-push, delete-data, external-send, credentials, funds or outside-workspace.")
     return "Perform read-only analysis, review and verification in the authorized workspace."
 

@@ -842,6 +842,21 @@ exit $LASTEXITCODE
 class ReceiptWaitTests(Fixture):
     send_wait = ("send", "--to", "reviewer", "--project", "example", "--body", "review")
 
+    def test_both_wait_deadlines_and_overrides(self):
+        self.assertEqual(bus.WAIT_TIMEOUT, 28800)
+        for command, flag in (([*self.send_wait, "--wait-reply"], "--wait-timeout"),
+                              (["wait-reply", "--reply-to", "task"], "--timeout")):
+            for options, expected in (([], 28800), ([flag, "12.5"], 12.5), ([flag, "86400"], 86400)):
+                with patch.object(sys, "argv", ["bus.py", *command, *options]):
+                    args = bus.cli()
+                wait = bus.send_wait_options(args) if args.cmd == "send" else args
+                bus.validate_wait(wait.interval, wait.timeout, wait.kinds)
+                self.assertEqual(wait.timeout, expected)
+            for invalid in ("0", "86401"):
+                with patch.object(sys, "argv", ["bus.py", "--config", str(self.a.file), *command, flag, invalid]):
+                    with self.assertRaisesRegex(ValueError, "Invalid wait"):
+                        bus.main(bus.cli())
+
     def test_send_wait_streams_receipt_and_returns_archived_http_reply(self):
         srv = hub_server.server(self.root / "sample", self.token, 0)
         allow_read = threading.Event()
@@ -1802,18 +1817,18 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "SKILL.md": "78201ad404ea371e138b141ac3b926420219ae63e31c980be64e226d32aae0a0",
+    "SKILL.md": "5fb5ba3090c75245d30dcc53a5bb6f7e366f346f3a6d84f96c74fd982b99f9aa",
     "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "99e72e5604279649a342df989e4350e36791fb72632acdfb05b1fd4c24c566ac",
-    "references/harness-adapters.md": "e1553718510ea66cea74e4e8bc4a02b3fadaf0e4ceff4f9bf90ff9b1a17bd2fe",
-    "scripts/bus.py": "a3f9779b393332295f4e814320881b9170b06ad625d0af4e872298c695c35942",
+    "references/protocol.md": "209f488bfefdb6aa33ce5be4493d5c0746d9868e2c7c87f5e0a4972541f5b24f",
+    "references/harness-adapters.md": "e222ba42c227870c1d6b8b227e7ae7c3fea9d4ebc5f1f4aa7ef7e56cc233db7b",
+    "scripts/bus.py": "2ab6411bfc8bd45fbe2b2746558f6ce4f05435046934d8eeb8f4228c0cab2440",
     "scripts/transports.py": "3c0c169f3a415d77f9866c6455c62d26b1737a15ff24dd71c68c81264fa2d62a",
-    "scripts/claim.py": "1168e95ad8e31adcbcf4e88e5290486e74199873916b750d1719e5d46e3fbb11",
+    "scripts/claim.py": "b096a706ca9efca7573a9c0cf4103bc94e889be7b4ab7be2ee867ac2d575982f",
     "scripts/enrollment.py": "813be54d0d54d27c0ac84e4f8acc89377013beb723800a860089f383a59ccabc",
-    "scripts/maintenance.py": "c14fb66445d1d9e002063836d38ec6de1fb47a749c55a091af59989e3cd29558"
+    "scripts/maintenance.py": "d1d831a42f81152d5e5ff30cbed52ec31c56dac78092ddce63265ef4027584e9"
 }
-SELF_SEAL = "d9a17899019339ed5c3d769eebefe3084856af81f174a846224c28f735a1b4c1"
+SELF_SEAL = "fdf1d948bc57855d79a859ce6550d0b43afd823f3fa257f5425454bf41cc5cbc"
 
 
 def fingerprint(path, is_self=False):
@@ -2494,6 +2509,10 @@ $claimArgs = $request.argv
 
 
 class MaintenanceTests(Fixture):
+    def test_v41_upgrade_preserves_install_and_config(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V41_ZIP", "8c15c2a4faef65ea4cc4986fd843ea37ba3de1b4257068f84ade3b25a07047c0",
+                            "ab8906db04d8b8f865ca024ab16c224131fdbe68046468739e389609a6103d51")
+
     def test_v32_upgrade_compatibility(self):
         # The release suite supplies the exact previous ZIP as an offline test fixture.
         self.verify_upgrade("AGENT_BUS_TEST_V32_ZIP", "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab",
@@ -3132,6 +3151,24 @@ class HarnessCheckTests(Fixture):
 
 
 class DistributionTests(unittest.TestCase):
+    def test_station_and_chat_roles_and_implement_scope(self):
+        guide = claim.standby_guide(Path("station.json"), ROOT, harness="codex")
+        roles = ("Master Node", "Worker Node", "Sender", "Mailroom", "Executor")
+        self.assertEqual(guide["recommended_title"], "📮 Agent Bus Inbox")
+        docs = ("SKILL.md", "references/protocol.md", "references/harness-adapters.md")
+        texts = [guide["original_chat"]] + [(ROOT / path).read_text(encoding="utf8") for path in docs]
+        for text in texts:
+            for role in roles:
+                self.assertIn(role, text)
+        for role in ("Mailroom", "Executor"):
+            self.assertIn(role, guide["launch_prompt"])
+        instruction = maintenance.operation_instruction("implement")
+        for term in ("Git", "DECISION.MD", "temporary directories created by this task",
+                     "user data", "production databases", "external assets", "outside the authorized workspace",
+                     *bus.RESERVED):
+            self.assertIn(term, instruction)
+        self.assertIn("read-only", maintenance.operation_instruction("review"))
+
     def test_recursive_distribution_audit_including_tests(self):
         audit(ROOT, development=True)
         with tempfile.TemporaryDirectory() as dest:

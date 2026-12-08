@@ -362,14 +362,14 @@ def answer_ping(transport, connect, code, old):
 INBOX_TITLE = "📮 Agent Bus Inbox"
 INBOX_USAGE = (
     "**重要提醒：永远不要在置顶的 " + INBOX_TITLE + " 中下达项目指令或展开业务讨论。"
-    "监听会话改名后也一样。业务上下文会影响指令同步与自动监听。**\n\n"
-    "在其他日常或项目聊天中复制下面这句，填入收件人、项目和要求，由获准派单的身份发送：\n"
+    "Mailroom（传达室）改名后也一样。业务上下文会影响指令同步与自动监听。**\n\n"
+    "在其他日常或项目聊天中，由主节点 Master Node 上的 Sender（发件会话）复制下面这句，填入收件人、项目和要求，由获准派单的身份发送：\n"
     "\n```text\n请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。\n```\n\n"
-    "执行者在登记的项目聊天里工作和回报：完成后向原发件人回复 done，遇到高风险先暂停并上报 blocked。"
+    "工作节点 Worker Node 上的 Executor（执行会话）在登记的项目或 _general 中工作和回报：完成后向原发件人回复 done，遇到高风险先暂停并上报 blocked。"
     "两种回报都用 `--reply-to <来信传输ID>` 关联原任务。Worker 的 blocked 默认送负责人；"
     "显式指定 --to human 时只送 human。新发现的红线用 `--safety-effect` 标明。"
-    "项目执行者直接向 Master 回报，等待本地人工确认前先发 blocked，获准完成后对同一原信发 done。"
-    "Master 派单首选一次调用 bus.py --config CONFIG send ... --wait-reply；超时后用 wait-reply --reply-to TASK_ID 续等；"
+    "Executor 直接向 Sender 回报，等待本地人工确认前先发 blocked，获准完成后对同一原信发 done。"
+    "Sender 派单首选一次调用 bus.py --config CONFIG send ... --wait-reply；超时后用 wait-reply --reply-to TASK_ID 续等；"
     "收到 blocked 后可加 --after-id BLOCKED_ID 续等。"
 )
 
@@ -381,7 +381,7 @@ SCOPE_GUIDE = ("安装收尾或首次接单前运行 workspace suggest，结合�
 MATCH_GUIDE = ("结合原信项目名和正文，唯一明确匹配才用 dispatch ID --target-project ALIAS。"
                "仅在任务明确要求新建项目且本机授权时用 dispatch ID --create-project。"
                "有歧义、候选未列全或没有匹配时，park ID，关联回复 blocked，提供可共享的候选别名，再立即 watch --interval 5。")
-HEADED_GUIDE = (MATCH_GUIDE + "先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
+HEADED_GUIDE = (MATCH_GUIDE + "Mailroom（传达室）负责分拣和转交，业务交给 Executor（执行会话）。先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
                 "复用或创建该目录的项目聊天，通过宿主跨聊天转交来信 ID 和本机登记的操作。"
                 "看门铁律：阻塞 watch --interval 5，收到信后尝试派发。项目接单后 ack ID --handoff-receipt RECEIPT；暂时无法转交则 park ID --reason 原因。对有资格回复且未到 hop 上限的原信，关联上报 blocked，Worker 默认送负责人。处理完同批后立即重新阻塞 watch --interval 5。"
                 "awaiting-handoff 时先核对此前投递，防止重复开聊。")
@@ -390,7 +390,7 @@ HEADED_GUIDE = (MATCH_GUIDE + "先 dispatch ID --dry-run。headed-auto 时正式
 def standby_guide(config, skill_root, *, created=False, harness=None):
     watch = [sys.executable, "-I", "-B", "-X", "utf8", str(Path(skill_root) / "scripts/bus.py"),
              "--config", str(config), "watch"]
-    purpose = "独立收件箱只守信、转交到登记项目并记录回执，项目工作留在项目聊天。展示名随时可改。"
+    purpose = "Mailroom（传达室）只负责守信、分拣、暂存、转交到登记项目及归档；Executor 执行项目任务。工作节点采用带头值守时需要此窗口，主节点按需启用。展示名随时可改。"
     if harness == "deepseek-harness":
         guidance = ("DeepSeek Harness 0.2.1.0 缺少退出唤醒、跨会话派活和程序化建聊置顶。"
                     "禁止用作常驻带头 Inbox；循环 job_output 每约 10 分钟唤醒模型并消耗 token。"
