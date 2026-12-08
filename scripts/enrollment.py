@@ -271,6 +271,7 @@ def register(bus, row, apply):
     # Retain the exact approval intent across upgrades and interrupted writes.
     if record["state"] == "issued":
         contact["projects"] = p["projects"]
+        contact["allow_new_projects"] = True
     else:
         contact = record.get("contact", contact)
     if record["state"] == "issued":
@@ -311,7 +312,8 @@ def register(bus, row, apply):
     cfg = current_config(bus)
     current_contact = dict(cfg.get("roster", {}).get(agent, {}))
     current_contact.pop("allow_new_projects", None)  # Local addressing consent is independent of enrollment.
-    need(agent in cfg["agents"] and current_contact == contact, "Registered membership changed")
+    need(agent in cfg["agents"] and current_contact == {k:v for k,v in contact.items() if k != "allow_new_projects"},
+         "Registered membership changed")
     details = dict(version=1, thread_id=code, invite_id=record["invite_id"], master_id=bus.me,
                    agent_id=agent, report_id=row["id"], nonce=record["nonce"])
     dest = "bus:inbox:" + agent

@@ -15,7 +15,7 @@ Bus 传短任务、问题、答复和状态。大文件、技能包与完整工�
 
 1. **设备在哪里？** 同一台电脑上的多个宿主，默认选共享本机目录（local-dir），无需服务、端口或密钥。需要本机 HTTP 服务时选本机新建，向导自动生成或复用私有 hub.token。个人多机可让远端 Hub 仅监听回环端口 56000，各端通过 SSH 转发，无需域名和证书。用 tunnel status 检查、tunnel render 生成常驻模板；云端节点可选已有 HTTPS Hub。
 2. **角色与身份**。确认本机是否担任 Master（coordinator）及自选 agent_id。加入方（Worker）使用来自已知 Master 的私密提示词；先只读预览，展示内容和本机状态，确认后才落盘。
-3. **本机工作区**。Master 和 Worker 都在安装收尾或首次接单前运行 `workspace suggest`，结合项目记忆展示 2～3 个编号选项，含手动逐项登记。用户选定后用 `workspace scope ... --apply` 保存发件人、常规操作及是否允许新建。Master 用 `peer add --agent ID --allow-new-projects` 单独开启该 Worker 的新项目寻址。
+3. **本机工作区**。Master 和 Worker 都在安装收尾或首次接单前运行 `workspace suggest`，结合项目记忆展示 2～3 个编号选项，含手动逐项登记。用户选定后用 `workspace scope ... --apply` 保存发件人、常规操作及是否允许新建。选一个存放项目的根目录，后续任务会自动落到里面的对应工程；不选也没关系，我会在 <默认路径> 建个默认工作区兜底。 新 Worker 在 Master 端默认可寻址新项目，按需用 `peer add --agent ID --no-allow-new-projects` 关闭。
 4. **安全与入册策略**。确认六类高风险动作均暂停，选择逐人审批或对一个已点名的新 Worker 提前授权。展示配置、安装位置、会启动的服务、发布邀请与报到资料，取得人类确认。仅有安装意图时把提示词交给本用户；向别人外发另循授权。
 
 使用 setup 时传 --harness NAME 选择本机宿主的等待指引。Master 确认后，向导建站并运行 doctor，成功后发布内嵌邀请并显示可复制的私密提示词。本机服务通过随机就绪值校验，local_hub_pid 为实际监听进程。远端方案先在本机准备密钥、ZIP 和操作清单，执行远端变更前须单独获准。
@@ -55,15 +55,15 @@ peer add --agent data-worker --role worker --strengths "检查数据" --project 
 project add --alias web --workspace LOCAL_WEB_DIR --sender planner --operation review
 ~~~
 
-`peer add` 只写本机通讯录。可重复的 `--project` 记录该收件人的远端别名，用于发信寻址。Master 审批报到时自动登记 Worker 上报的别名。旧通讯录缺少别名时按空列表处理。本机接收执行仍须本机项目、发件人、操作及宿主授权。`project add` 默认为 manual、routine、review；按需重复 `--sender` 和 `--operation`。新 workspace scope 默认 review（只读）与 implement（本地实施、隔离测试、配对私有 Relay），已有作用域沿用原授权。变更已有项目需显式 `--replace`，它会以本次提供的完整绑定替换该条目。加 `--dispatch headed-auto` 授权带头 Inbox 自动转交。编辑后重启运行中的 watch/daemon。
+`peer add` 只写本机通讯录。可重复的 `--project` 记录该收件人的远端别名，用于发信寻址。Master 审批报到时自动登记 Worker 上报的别名。旧通讯录缺少别名时按空列表处理。本机接收执行仍须本机项目、发件人、操作及宿主授权。`project add` 默认为 manual、routine、review；按需重复 `--sender` 和 `--operation`。新 workspace scope 默认允许在默认根目录创建项目，使用 headed-auto；常规操作为 review（只读）与 implement（本地实施、隔离测试、配对私有 Relay），已有作用域沿用原授权。变更已有项目需显式 `--replace`，它会以本次提供的完整绑定替换该条目。加 `--dispatch headed-auto` 授权带头 Inbox 自动转交。用 `project remove --alias ALIAS` 解除单项绑定。`workspace scope --prune-conflicts` 预览冲突，加 `--apply` 时备份并移除列出的绑定。两者都保留目录。编辑后重启运行中的 watch/daemon。
 
-如遇 `Unknown sender or wrong inbox`，保留 pending，用 `poll` 核对传输 ID、收件人及发件人，再从可信渠道确认真实身份。获准后执行 `peer add` 并重新 `dispatch ID --dry-run`。需要执行时另核对本机项目权限；成功交付后归档。若操作者确认是错投或应丢弃，可对本机已 poll 的该条传输 ID 手动 `ack ID`。
+如遇 `Unknown sender or wrong inbox`，用 `held list` 或 `watch --include-parked` 核对传输 ID、收件人及发件人，再从可信渠道确认真实身份。获准后执行 `peer add` ，用 `held retry ID` 恢复已暂存的信，再运行 `dispatch ID --dry-run`。需要执行时另核对本机项目权限；成功交付后归档。若操作者确认是错投或应丢弃，可对本机已 poll 的该条传输 ID 手动 `ack ID --discard --reason 原因`。
 
 Master 派单前按意图审视六类高风险动作：先拆出获准的本地 implement，再单独确认高风险步骤。跨机影响面不清时先派 review；已获准的常规重构可直接派 implement。Coordinator 读本机 `roster` 中各节点的 role 和 strengths，按专长拆解任务、选人和验收。`doctor` 显示生效的角色、负责人和通讯录。通讯录描述只供选人参考。每个节点自己执行发件权限检查。默认 `allow_worker_to_worker_task=false`，只接受 `coordinator_id` 或保留身份 `human` 派发的 task；显式设为 true 可开放已登记节点互派。任一方式仍须通过项目、发件人、操作、信任和宿主权限检查。
 
 换负责人时，在相关节点修改 `coordinator_id`，同时把新旧负责人各自的 `role` 调整为 coordinator / worker。在已有项目发件人范围内即可生效。停止旧 daemon/watch，保存配置并重新启动，CLI 单次命令会重新读取。旧配置不自动改写，缺字段时负责人取 human、互派关闭、通讯录为空；本机角色按 identity 是否等于负责人推导。升级时保留现有身份、项目、传输和状态目录。共享密钥仅证明请求来自该信任组，持有者可冒用信封中的任何身份，包括 human。
 
-以下命令接在 `bus.py --config FILE` 后，ID 取自实际回执。发送中文、多行、引号、`$var` 或 Markdown 正文时优先用 `--body-file body.txt`。文件与 `--body -` 均严格解码 UTF-8，只移除一个开头的 BOM，保留其余字符、空白和换行。PowerShell 5.1 的字符串管道会附加行结束符；需要精确保留末尾时用文件选项。自举源码通过管道交给 Python 前应按邀请将 `[Console]::InputEncoding` 和 `$OutputEncoding` 都设为 `[Text.UTF8Encoding]::new($false)`。普通短文本仍可用 `--body TEXT`。三种输入共用非空与 16 KiB 信封校验。
+省略 `send --project` 时回复或返工继承父信项目，独立信使用 `_general`。未显式绑定时，常规操作在个人主目录的 `agent-bus-workspaces/_general` 中转交。以下命令接在 `bus.py --config FILE` 后，ID 取自实际回执。发送中文、多行、引号、`$var` 或 Markdown 正文时优先用 `--body-file body.txt`。文件与 `--body -` 均严格解码 UTF-8，只移除一个开头的 BOM，保留其余字符、空白和换行。PowerShell 5.1 的字符串管道会附加行结束符；需要精确保留末尾时用文件选项。自举源码通过管道交给 Python 前应按邀请将 `[Console]::InputEncoding` 和 `$OutputEncoding` 都设为 `[Text.UTF8Encoding]::new($false)`。普通短文本仍可用 `--body TEXT`。三种输入共用非空与 16 KiB 信封校验。
 
 ~~~text
 send --to reviewer --project example --kind task --operation review --body "请核对这次评审的范围" --wait-reply
@@ -79,7 +79,7 @@ history --message-id MESSAGE_UUID
 ~~~
 
 Master 首选一次调用 `send ... --wait-reply`，使用宿主的退出唤醒或阻塞等待。stderr 立即给出已发 ID 和线程；stdout 在读到回执或超时后输出一份 JSON。超时或等待出错用 `wait-reply --reply-to TASK_ID` 续等；已收到 blocked 时加 `--after-id BLOCKED_ID`。发送时可用 `--origin-chat ID` 记录本机来源。
-`watch` 阻塞至读到 pending 信件，输出整批 JSON 后退出，宿主可据此唤醒 Inbox。`daemon` 空闲时只轮询，有信时按顺序投递，取得成功回执后归档。manual 与未授权项目保留 pending。headed-auto 先正式 dispatch，按返回的 workspace 核对、复用或新建对应项目聊天，以宿主跨聊天投递；收到真实接单回执后才 ack。 这两个命令对 HTTP Hub 的只读 GET 遇到超时或临时连接故障时，依次等待 1、2、4、8 秒重试，第五次读取仍失败就非零退出。读取成功即复位，退避期间 stdout 保持安静。HTTP 错误（含 401、403、503）、无效配置和宿主拒绝立即报错。投递、发送、认领及归档继续按各自的回执处理。
+`watch` 阻塞至读到 pending 信件，输出整批 JSON 后退出，宿主可据此唤醒 Inbox。`daemon` 空闲时只轮询，有信时按顺序投递，取得成功回执后归档。看门铁律：阻塞 watch --interval 5，收到信后尝试派发。项目接单后 ack ID --handoff-receipt RECEIPT；暂时无法转交则 park ID --reason 原因。对有资格回复且未到 hop 上限的原信，关联上报 blocked，Worker 默认送负责人。处理完同批后立即重新阻塞 watch --interval 5。 daemon 会自动暂存未能转交的信。`held list` 查原因，`held retry ID` 重新投递，操作员用 `held discard ID` 或 `ack ID... --discard` 归档弃件。headed-auto 先正式 dispatch，按返回的 workspace 核对、复用或新建对应项目聊天，以宿主跨聊天投递；收到真实接单回执后才 ack。 这两个命令对 HTTP Hub 的只读 GET 遇到超时或临时连接故障时，依次等待 1、2、4、8 秒重试，第五次读取仍失败就非零退出。读取成功即复位，退避期间 stdout 保持安静。HTTP 错误（含 401、403、503）、无效配置和宿主拒绝立即报错。投递、发送、认领及归档继续按各自的回执处理。
 
 除下述 DeepSeek Harness 限制外，带侧边栏的 GUI 宿主，Master setup 就绪或 Worker 接通后，默认引导建立可见、独立、置顶的 **📮 Agent Bus Inbox** 并运行 watch。先核实同配置的消费者，再请人类明确确认创建、置顶和启动。Antigravity 可用授权接口新建无项目会话，由新会话执行 `inbox pin --set-default-title` 并挂起 watch。Codex Desktop 必须阻塞在 watch --interval 5 调用内，禁止用短 yield_time_ms 后结束回合。其他 GUI 核实后台唤醒或阻塞能力，两者均不可用时说明需手动 poll。在原聊天给出回执里的 `standby.launch_prompt`，引导开窗、置顶和启动。
 
@@ -93,7 +93,7 @@ Inbox Chat 只看路由字段、发起项目投递、保存回执与归档。禁
 
 项目执行者直接向 Master 回报；等待本地确认前先发 `blocked --reply-to 原任务ID`，获准完成后对同一 ID 发 done。无需 Worker Inbox 大模型转述。无 Hub 凭据的适配器通过结构化结果报告 `blocked`、`done` 或 `answer`，由收件进程按原信代发。同步适配器写 stdout，异步项目写注册工作区内的结果文件。[项目回执格式](references/harness-adapters.md#returning-a-result-without-hub-credentials)
 
-Worker 的 blocked 默认送负责人。原消息由负责人发出，或触及保留安全动作时，另送 `bus:inbox:human`；负责人就是 human 时只送一份。普通 Worker 互派被拦截只向负责人报告 `feedback.reason=unauthorized_task_sender`。执行中遇到安全红线，把协议枚举值写入结果的 `safety_effect`；人工上报可用 `send --kind blocked --project example --operation review --reply-to 父信ID --safety-effect external-send --body "需要外发授权"`。
+Worker 的 blocked 默认送负责人。显式 `--to human` 时只送 human。普通 Worker 互派被拦截只向负责人报告 `feedback.reason=unauthorized_task_sender`。执行中遇到安全红线，把协议枚举值写入结果的 `safety_effect`；人工上报可用 `send --kind blocked --project example --operation review --reply-to 父信ID --safety-effect external-send --body "需要外发授权"`。
 
 Coordinator 收到 done 后无需客套回复。按需核对项目结果或引用的产物，决定汇总给人类，或对已完成的原指派发起返工。用 `send --kind task --rework-of DONE传输ID --to 原Worker --project 原项目 --operation review --body "具体返工要求"` 生成同线程的新 task，关联完成回执并把 hop 加一。达到上限就停。普通 reply-to 不能回复 done。
 

@@ -124,7 +124,179 @@ class Fixture(unittest.TestCase):
         self.b = self.configure("reviewer")
 
 
+class HoldTests(Fixture):
+    def invoke(self, *args, ok=True):
+        proc = run_cli(self.b.file, *args)
+        self.assertEqual(proc.returncode == 0, ok, proc.stderr)
+        return json.loads(proc.stdout if ok else proc.stderr)
+
+    def test_local_hold_retry_and_operator_archive(self):
+        rid = self.task(body="字" * 180)
+        self.invoke("park", "absent", ok=False)
+        self.invoke("park", rid, "--reason", "need project chat")
+        item, = self.invoke("held", "list")["items"]
+        self.assertEqual((item["id"], item["from"], item["project"], item["kind"], item["operation"]),
+                         (rid, "planner", "example", "task", "review"))
+        self.assertEqual((item["body_length"], item["body_preview"], item["body_truncated"]),
+                         (180, "字" * 160, True))
+        self.assertEqual(self.invoke("poll")["items"], [])
+        self.assertEqual(self.invoke("watch", "--include-parked")["items"][0]["id"], rid)
+        self.assertEqual(self.b.transport.history(channel=bus.channel(self.b.me))["items"][0]["status"], "pending")
+        self.invoke("held", "retry", rid)
+        self.invoke("held", "retry", rid, ok=False)
+        self.assertEqual(self.invoke("poll")["items"][0]["id"], rid)
+        self.invoke("ack", rid, ok=False)
+        self.invoke("park", rid)
+        self.assertEqual(self.invoke("held", "discard", rid, "--reason", "superseded")["acked"], 1)
+        self.assertEqual(self.invoke("held", "list")["items"], [])
+        self.assertEqual(self.invoke("ack", rid, "--discard")["acked"], 0)
+        with closing(self.b.connect()) as db:
+            self.assertEqual(db.execute("SELECT id,reason FROM discarded").fetchall(), [(rid, "superseded")])
+            self.assertEqual(db.execute("SELECT id FROM confirmed_archives").fetchall(), [(rid,)])
+            self.assertEqual(db.execute("SELECT * FROM deliveries").fetchall(), [])
+        self.assertEqual(self.b.deliver(rid)["decision"], "discarded")
+        self.invoke("park", rid, ok=False)
+
+    def test_discard_protected_unknown_and_batch_validation(self):
+        protected = self.task(operation="funds")
+        p = dict(self.b.lookup(protected)["payload"], **{"from":"unknown"})
+        unknown = self.a.transport.post(bus.channel(self.b.me), p, None)["id"]
+        self.b.poll()
+        self.invoke("ack", protected, ok=False)
+        self.invoke("ack", protected, "absent", "--discard", ok=False)
+        self.assertEqual(len(self.b.visible(10)["items"]), 2)
+        self.assertEqual(self.invoke("ack", protected, unknown, "--discard")["acked"], 2)
+        self.assertFalse(self.a.poll()["items"])
+
+    def test_watch_waits_past_held_fifo_head_and_wakes_on_new_item(self):
+        rid = self.task()
+        self.b.park(rid, "waiting")
+        def arrive(_):
+            self.a.send("reviewer", "example", "fyi", "review", "fresh")
+        args = argparse.Namespace(cmd="watch", config=self.b.file, interval=5, limit=1)
+        with patch.object(time, "sleep", side_effect=arrive) as wait, redirect_stdout(io.StringIO()) as output:
+            result = bus.main(args)
+        wait.assert_called_once_with(5)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([r["payload"]["body"] for r in result["items"]], ["fresh"])
+
+    def test_daemon_parks_manual_unknown_and_unbound_then_archives_notice(self):
+        manual = self.task()
+        p = self.b.lookup(manual)["payload"]
+        invalid = self.a.transport.post(bus.channel(self.b.me), dict(p, **{"from":"unknown"}), None)["id"]
+        unbound = self.a.transport.post(bus.channel(self.b.me), dict(p, project="missing", message_id=str(uuid.uuid4())), None)["id"]
+        notice = self.task(kind="fyi")
+        proc = run_cli(self.b.file, "daemon", "--once")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual({r["id"] for r in self.b.held()["items"]}, {manual, invalid, unbound})
+        self.assertEqual([r["id"] for r in self.b.transport.history(status="acked")["items"]], [notice])
+        self.assertEqual(json.loads(run_cli(self.b.file, "daemon", "--once").stdout)["processed"], 0)
+
+    def test_http_full_held_window_exposes_latest_mail(self):
+        rows = [dict(id=str(i), payload={"body":str(i)}, channel=bus.channel(self.b.me), reply_to=None)
+                for i in range(402)]
+        with closing(self.b.connect()) as db, db:
+            db.executemany("INSERT INTO parked VALUES (?,'held',0)", [(r["id"],) for r in rows[:200]+rows[202:401]])
+        self.b.transport = object.__new__(transports.HttpHub)
+        with patch.object(self.b.transport, "poll", return_value={"items":rows[:200], "remaining":202}) as front, \
+                patch.object(self.b.transport, "history", return_value={"items":list(reversed(rows[202:]))}) as tail:
+            batch = self.b.visible(2)
+        front.assert_called_once_with(bus.channel(self.b.me), 200, None)
+        tail.assert_called_once_with(channel=bus.channel(self.b.me), status="pending", order="desc", limit=200)
+        self.assertEqual([r["id"] for r in batch["items"]], ["401"])
+        self.assertEqual(batch["pending_outside_windows"], 2)
+        restored = rows[200]
+        restored["payload"]["thread_id"] = str(uuid.uuid4())
+        self.b.remember(restored, inbound=True)
+        self.b.park(restored["id"], "deferred")
+        self.b.retry_held(restored["id"])
+        with patch.object(self.b.transport, "poll", return_value={"items":rows[:200], "remaining":202}), \
+                patch.object(self.b.transport, "history", side_effect=[
+                    {"items":list(reversed(rows[202:]))}, {"items":[restored]}]):
+            self.assertEqual([r["id"] for r in self.b.visible(2)["items"]], ["401", "200"])
+
+
 class WorkspaceTests(Fixture):
+    def test_general_project_inheritance_and_isolated_headed_workspace(self):
+        home = self.root / "home"
+        home.mkdir()
+        code = self.root / "code"
+        code.mkdir()
+        result = run_cli(self.b.file, "workspace", "scope", "--add-root", str(code), "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.b = bus.Bus(self.b.file)
+        with patch.object(Path, "home", return_value=home):
+            expected = home / "agent-bus-workspaces" / "_general"
+            for op in ("review", "implement"):
+                proc = run_cli(self.a.file, "send", "--to", self.b.me, "--operation", op, "--body", "task")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                rid = json.loads(proc.stdout)["id"]
+                self.b.poll()
+                self.assertEqual(self.b.lookup(rid)["payload"]["project"], "_general")
+                preview = self.b.deliver(rid, dry=True)
+                self.assertEqual(preview["workspace"], str(expected))
+                if op == "review":
+                    self.assertFalse(expected.parent.exists())
+                    self.b.deliver(rid, headed=False)
+                    self.assertFalse(expected.parent.exists())
+                self.b.deliver(rid)
+                self.assertTrue(expected.is_dir())
+                self.b.ack([rid], "project accepted")
+            self.assertFalse((code / "_general").exists())
+        parent = self.task()
+        done = self.b.send(self.a.me, None, "done", "review", "finished", parent=parent)["id"]
+        self.a.poll()
+        job = self.a.send(self.b.me, None, "task", "review", "revise", rework=done)["id"]
+        self.assertEqual(self.a.lookup(job)["payload"]["project"], "example")
+        self.assertFalse(self.a.can_address_project("unregistered", "_general"))
+
+    def test_general_sender_effect_and_explicit_binding(self):
+        rid = self.task(project="_general", operation="funds")
+        self.assertEqual(self.b.deliver(rid, dry=True)["reason"], "protected_effect")
+        row = self.b.lookup(rid)
+        row["payload"].update(operation="review", kind="question")
+        self.b.peers.add("peer")
+        row["payload"]["from"] = "peer"
+        self.assertEqual(self.b.route(row), ("blocked","project_or_sender_unregistered"))
+        row["payload"]["from"] = self.b.coordinator
+        self.b.cfg["projects"]["_general"] = self.b.cfg["projects"]["example"]
+        self.assertEqual(self.b.route(row), ("manual", None))
+
+    def test_scope_conflict_preview_prune_and_remove_preserve_files(self):
+        path = self.root / "code"
+        path.mkdir()
+        marker = path / "keep"
+        marker.touch()
+        cfg = self.b.file.read_bytes()
+        scope = ("workspace","scope","--add-root",str(path),"--prune-conflicts")
+        preview = json.loads(run_cli(self.b.file, *scope).stdout)
+        self.assertTrue(preview["workspace_scope"]["allow_create"])
+        self.assertEqual(preview["workspace_scope"]["dispatch"], "headed-auto")
+        self.assertEqual(preview["shadowed_projects"][0]["alias"], "example")
+        self.assertEqual(self.b.file.read_bytes(),cfg)
+        applied = json.loads(run_cli(self.b.file, *scope, "--apply").stdout)
+        self.assertEqual(applied["pruned"], ["example"])
+        self.assertEqual(Path(applied["backup"]).read_bytes(),cfg)
+        self.assertFalse(bus.Bus(self.b.file).cfg["projects"])
+        self.assertEqual(run_cli(self.b.file,"project","add","--alias","code","--workspace",str(path),
+                                 "--sender","planner").returncode,0)
+        cfg = self.b.file.read_bytes()
+        removed = json.loads(run_cli(self.b.file,"project","remove","--alias","code").stdout)
+        self.assertEqual(Path(removed["backup"]).read_bytes(),cfg)
+        self.assertEqual(removed["removed"],"code")
+        self.assertNotEqual(run_cli(self.b.file,"project","remove","--alias","code").returncode,0)
+        self.assertTrue(marker.is_file())
+
+    def test_suggest_prompt_and_new_peer_defaults(self):
+        suggested = maintenance.workspace_suggest()
+        spare = Path.home() / "agent-bus-workspaces"
+        self.assertEqual(suggested["default_workspace"], str(spare))
+        self.assertEqual(suggested["prompt"], f"选一个存放项目的根目录，后续任务会自动落到里面的对应工程；不选也没关系，我会在 {spare} 建个默认工作区兜底。")
+        for name, flags, expected in (("first", [], True), ("second", ["--no-allow-new-projects"], False)):
+            add = ("peer", "add", "--agent", name)
+            self.assertEqual(run_cli(self.a.file, *add, *flags).returncode, 0)
+            self.assertEqual(run_cli(self.a.file, *add, "--strengths", "review").returncode, 0)
+            self.assertIs(bus.Bus(self.a.file).roster[name]["allow_new_projects"], expected)
     @staticmethod
     def darwin_buffer(flags=0x1000, fs_type=b"apfs", mount=b"/System/Volumes/Data"):
         data = bytearray(2168)
@@ -460,7 +632,7 @@ exit $LASTEXITCODE
         self.assertEqual(new["projects"], before["projects"])
         self.assertFalse(new["allow_worker_to_worker_task"])
         self.assertEqual(new["agents"], before["agents"] + ["gamma"])
-        self.assertEqual(new["roster"]["gamma"], dict(role="worker", strengths="analysis", projects=["data"]))
+        self.assertEqual(new["roster"]["gamma"], dict(role="worker", strengths="analysis", projects=["data"], allow_new_projects=True))
         invoke("peer", "add", "--agent", "gamma", ok=False)
         invoke("peer", "add", "--agent", "human", ok=False)
         invoke("peer", "add", "--agent", "other", "--role", "coordinator", ok=False)
@@ -968,7 +1140,8 @@ class ProtocolTests(Fixture):
         self.assertEqual(json.loads(cfg.read_bytes()), initialized)
         rid = self.task()
         self.assertEqual(json.loads(run_cli(self.b.file, "dispatch", rid, "--dry-run").stdout)["decision"], "manual")
-        self.assertNotEqual(run_cli(self.b.file, "daemon", "--once").returncode, 0)
+        self.assertEqual(run_cli(self.b.file, "daemon", "--once").returncode, 0)
+        self.assertEqual(self.b.held()["items"][0]["id"], rid)
         self.assertEqual(self.b.poll()["items"][0]["id"], rid)
 
     def test_watch_waits_wakes_and_returns_complete_body(self):
@@ -1112,15 +1285,17 @@ class RoleTests(Fixture):
         rid = self.receive(self.c, operation="git-push")
         self.assertEqual(self.b.deliver(rid)["reason"], "protected_effect")
         self.assertEqual(len(self.notices(self.a, rid)), 1)
-        self.assertEqual(self.notices(self.h, rid)[0]["channel"], "bus:inbox:human")
+        self.assertEqual(self.notices(self.h, rid), [])
 
-    def test_manual_block_copies_coordinator_origin_and_deduplicates(self):
+    def test_manual_block_single_destination_and_explicit_human(self):
         rid = self.receive(self.a, kind="question")
         args = ["send", "--kind", "blocked", "--project", "example", "--reply-to", rid, "--body", "Need input"]
         receipts = [json.loads(run_cli(self.b.file, *args).stdout) for _ in range(2)]
         self.assertEqual(receipts[0], receipts[1])
         manager, human = self.notices(self.a, rid), self.notices(self.h, rid)
-        self.assertEqual((len(manager), len(human)), (1, 1))
+        self.assertEqual((len(manager), len(human)), (1, 0))
+        self.assertEqual(run_cli(self.b.file, *args, "--to", "human").returncode, 0)
+        human = self.notices(self.h, rid)
         self.assertNotEqual(manager[0]["payload"]["message_id"], human[0]["payload"]["message_id"])
         self.assertEqual(manager[0]["payload"]["feedback"], human[0]["payload"]["feedback"])
         with self.assertRaises(ValueError):
@@ -1137,9 +1312,9 @@ class RoleTests(Fixture):
             self.b.forward_result(self.b.lookup(rid), result)
             receipt = self.notices(self.a, rid)[0]["payload"]["feedback"]
             self.assertEqual(receipt["safety_effect"], effect)
-            self.assertEqual(len(self.notices(self.h, rid)), int(bool(effect)))
+            self.assertEqual(len(self.notices(self.h, rid)), 0)
 
-    def test_async_block_copies_human_and_obeys_hop_limit(self):
+    def test_async_block_coordinator_only_and_obeys_hop_limit(self):
         self.automated({"type": "codex", "mode": "queue", "thread": str(uuid.uuid4()), "executable": sys.executable})
         for maximum in (1, 4):
             self.c.maximum = maximum
@@ -1154,8 +1329,8 @@ class RoleTests(Fixture):
                                                     safety_effect="funds", body="Approval needed")))
             self.b.collect_results()
             self.b.collect_results()
-            for peer in (self.a, self.h):
-                self.assertEqual(len(self.notices(peer, rid)), int(maximum > 1))
+            self.assertEqual(len(self.notices(self.a, rid)), int(maximum > 1))
+            self.assertEqual(self.notices(self.h, rid), [])
 
     def test_human_as_coordinator_receives_single_copy(self):
         self.base["coordinator_id"] = "human"
@@ -1191,21 +1366,21 @@ class RoleTests(Fixture):
         rid = self.receive(self.a)
         original = self.b.transport.post
 
-        def lose_human_receipt(target, payload, parent):
+        def lose_coordinator_receipt(target, payload, parent):
             receipt = original(target, payload, parent)
-            if target == bus.channel("human"):
+            if target == bus.channel("planner"):
                 raise TimeoutError("receipt lost")
             return receipt
 
         args = (None, "example", "blocked", "review", "Need approval")
-        with patch.object(self.b.transport, "post", side_effect=lose_human_receipt):
+        with patch.object(self.b.transport, "post", side_effect=lose_coordinator_receipt):
             with self.assertRaises(TimeoutError):
                 self.b.send(*args, parent=rid)
         with patch.object(self.b.transport, "post", side_effect=AssertionError("duplicate")):
             receipts = self.b.send(*args, parent=rid)
-        self.assertEqual(set(receipts["recipients"]), {"planner", "human"})
+        self.assertEqual(set(receipts["recipients"]), {"planner"})
         self.assertEqual(len(self.notices(self.a, rid)), 1)
-        self.assertEqual(len(self.notices(self.h, rid)), 1)
+        self.assertEqual(len(self.notices(self.h, rid)), 0)
 
     def test_uncommitted_leg_requires_confirmed_retry(self):
         rid = self.receive(self.a)
@@ -1215,7 +1390,7 @@ class RoleTests(Fixture):
                 self.b.send(*args, parent=rid)
         with self.assertRaises(ValueError):
             self.b.send(*args, parent=rid)
-        self.assertEqual(len(self.b.send(*args, parent=rid, retry=True)["recipients"]), 2)
+        self.assertEqual(len(self.b.send(*args, parent=rid, retry=True)["recipients"]), 1)
 
     def test_legacy_config_safe_defaults_and_strict_fields(self):
         legacy = json.loads(self.b.file.read_bytes())
@@ -1513,18 +1688,18 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "SKILL.md": "b0b152d42a4dd332719bd5e6efa9be60869731560066fc9326ec8017c1cb180c",
+    "SKILL.md": "daa330f6eadc37717f2e9dfaecf2189998d6028dd23999c5fd2237e017e3f671",
     "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "87f5960f486de7e4f95a4cb61b10b11686703d768c2f1f5335de3b6a65fb0df3",
-    "references/harness-adapters.md": "9e73e7a1445246335da1b0b73d8f719799ca7ebc30f7e0438305bab2a58f5ede",
-    "scripts/bus.py": "c478baf826b0193018759c0787a00adc793152626880b59265ca51423b902a19",
+    "references/protocol.md": "33e4bf664dabfbd42cd33c3d706aab3eb076588839d8c3edd3850dfda7ad9781",
+    "references/harness-adapters.md": "a9870e3d5740578f8f377d177d68c058330628125d2b246a21ba0602f6464a49",
+    "scripts/bus.py": "344ae24978537bbbdd997b2d2c3838591cd717a079fdde1aee919d725548fe37",
     "scripts/transports.py": "3c0c169f3a415d77f9866c6455c62d26b1737a15ff24dd71c68c81264fa2d62a",
-    "scripts/claim.py": "6c2192f938c3a4ee1c0c10eef8349df49852a270bd836294e3df892253fea1f8",
-    "scripts/enrollment.py": "79188c0d969c8ce71e3ec75f9d77b75ee11cace654e1387c4b9c2d7ac8fe7eab",
-    "scripts/maintenance.py": "c71b59aab6ded243cd53dbedc3971a88a3f858ceefef05bf1bfa66539ab08e9c"
+    "scripts/claim.py": "1f264b94edf274736944eebf6db46b6a41394bbcdf0810cec42efd2924ceeb01",
+    "scripts/enrollment.py": "813be54d0d54d27c0ac84e4f8acc89377013beb723800a860089f383a59ccabc",
+    "scripts/maintenance.py": "2efb2566ebba2392f92b6ace4245601481a60fcc2335c3bf81314ce346eb9c5a"
 }
-SELF_SEAL = "7a9eb96802287560d6e858f93ce07b48fa8f74e15383ac7edb839e5e64719d81"
+SELF_SEAL = "80be4fa991ff232e17e2a2ace8a00f21704ad3a583fc4dc34e0ce74844cb047f"
 
 
 def fingerprint(path, is_self=False):
@@ -1891,7 +2066,7 @@ $claimArgs = $request.argv
             self.assertEqual(sorted(r["payload"]["type"] for r in rows),
                              sorted(["enroll_" + k for k in ("invite", "report", "welcome", "ping", "pong")]))
             local = json.loads(self.a.file.read_bytes())
-            self.assertEqual(local["roster"]["candidate"], {"role": "worker", "strengths": "reviews", "projects": ["sandbox"]})
+            self.assertEqual(local["roster"]["candidate"], {"role": "worker", "strengths": "reviews", "projects": ["sandbox"], "allow_new_projects": True})
             self.assertEqual(local["projects"], self.base["projects"])
             rid = bus.Bus(self.a.file).send("candidate", "sandbox", "task", "review", "test")["id"]
             self.assertNotIn("sandbox", local["projects"])
@@ -2207,12 +2382,19 @@ $claimArgs = $request.argv
 class MaintenanceTests(Fixture):
     def test_v32_upgrade_compatibility(self):
         # The release suite supplies the exact previous ZIP as an offline test fixture.
-        digest = "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab"
+        self.verify_upgrade("AGENT_BUS_TEST_V32_ZIP", "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab",
+                            "865b26e184e00a50dd78ec94bd70f02f28b490b80693b5d28a5cf723967d858a")
+
+    def test_v321_upgrade_preserves_install_and_config(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V321_ZIP", "90b4ff53bcb99d7bbcd9e55162e5c6635a488acd87be1157dd33f6a529acd779",
+                            "6ae72bea43518a2c371b4add8392e8fca8a8533d8e0d0eb470a7dc8f800143d4")
+
+    def verify_upgrade(self, fixture, digest, archive_hash):
         self.assertIn(digest, maintenance.PREVIOUS_TREES)
-        previous = os.environ.get("AGENT_BUS_TEST_V32_ZIP")
+        previous = os.environ.get(fixture)
         if previous:
             raw = Path(previous).read_bytes()
-            self.assertEqual(claim.sha(raw),"865b26e184e00a50dd78ec94bd70f02f28b490b80693b5d28a5cf723967d858a")
+            self.assertEqual(claim.sha(raw), archive_hash)
             old = claim.archive_files(raw)
             self.assertEqual(maintenance.tree_digest(old),digest)
             current = enrollment.audited_files()

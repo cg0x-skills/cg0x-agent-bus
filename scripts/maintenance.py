@@ -25,6 +25,7 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "90b4ff53bcb99d7bbcd9e55162e5c6635a488acd87be1157dd33f6a529acd779",
     "8e79885bb68dddd5fe5ccccb657d7437d6b0752d3e8363bdc4abde7580de54ab",
     "328afeca3a787a0cf7d116443c5af0eadbdbf22b5626c49080fd1c7b9dadb666",
     "1e3f78997e14a10d56bae2a13bda3ee2a5cf4a24b2239031412709fd73091939",
@@ -140,7 +141,9 @@ def workspace_suggest():
             choices.append({"path": str(spare), "description": "独立的项目工作区"})
     except (ValueError, OSError):
         pass
-    return {"options": choices + [{"path": None, "description": "仅手动逐项登记"}]}
+    return {"options": choices + [{"path": None, "description": "仅手动逐项登记"}],
+            "default_workspace": str(spare),
+            "prompt": f"选一个存放项目的根目录，后续任务会自动落到里面的对应工程；不选也没关系，我会在 {spare} 建个默认工作区兜底。"}
 
 
 def operation_instruction(name):
@@ -170,7 +173,7 @@ def validate_scope(s, cfg):
 
 def workspace_scope(bus, a):
     def update(cfg):
-        s = dict(cfg.get("workspace_scope", dict(roots=[], default_root=None, allow_create=False, dispatch="manual",
+        s = dict(cfg.get("workspace_scope", dict(roots=[], default_root=None, allow_create=True, dispatch="headed-auto",
                                                  senders=[bus.coordinator], operations={k: {"effect":"routine"}
                                                  for k in ("review", "implement")})))
         removed = {Path(v).expanduser() for v in a.remove_root}
@@ -180,11 +183,13 @@ def workspace_scope(bus, a):
             path = str(workspace_root(raw, missing=True))
             if path not in roots:
                 roots.append(path)
+        if "workspace_scope" not in cfg and not roots and not a.default_root and a.allow_create != "off":
+            roots.append(str(workspace_root(Path.home() / "agent-bus-workspaces", missing=True)))
         s["roots"] = roots
         if a.default_root:
             s["default_root"] = str(workspace_root(a.default_root, missing=True))
         elif s["default_root"] not in roots:
-            s["default_root"] = None
+            s["default_root"] = roots[0] if roots and "workspace_scope" not in cfg else None
         if a.allow_create:
             s["allow_create"] = a.allow_create == "on"
         if a.dispatch:
@@ -193,17 +198,27 @@ def workspace_scope(bus, a):
             s["senders"] = a.sender
         if a.operation:
             s["operations"] = {k: {"effect":"routine"} for k in a.operation}
-        validate_scope(s, cfg)
-        return s
+        paths = validate_scope(s, cfg)
+        conflicts = []
+        for alias, project in cfg["projects"].items():
+            path = (bus.file.parent / project["workspace"]).resolve()
+            creates = s["allow_create"] and s["dispatch"] == "headed-auto"
+            if (any(root == path or root in path.parents for root in paths)
+                    or alias == "_general" or project_alias(alias) and (creates or any((r / alias).is_dir() for r in paths))):
+                conflicts.append(dict(alias=alias, workspace=str(path), dispatch=project["adapter"]["type"]))
+        return s, conflicts
     if not a.apply:
-        return {"state":"preview", "workspace_scope":update(bus.cfg)}
+        scope, conflicts = update(bus.cfg)
+        return {"state":"preview", "workspace_scope":scope, "shadowed_projects":conflicts, "pruned":[]}
     with closing(bus.connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         cfg = bus.bound_config()
         before = sha(claim.canonical(cfg))
-        scope = update(cfg)
-        if scope == cfg.get("workspace_scope"):
-            return {"state":"unchanged", "workspace_scope":scope}
+        scope, conflicts = update(cfg)
+        pruned = [item["alias"] for item in conflicts] if a.prune_conflicts else []
+        result = {"workspace_scope":scope, "shadowed_projects":conflicts, "pruned":pruned}
+        if scope == cfg.get("workspace_scope") and not pruned:
+            return dict(result, state="unchanged")
         backup = bus.file.with_name(bus.file.name + ".bak." + stamp())
         atomic(backup, bus.file.read_bytes(), new=True, private=True)
         if scope["allow_create"]:
@@ -211,8 +226,10 @@ def workspace_scope(bus, a):
             if not target.exists():
                 create_child(target.parent, target.name)
         cfg["workspace_scope"] = scope
+        for alias in pruned:
+            del cfg["projects"][alias]
         bus.replace_config(cfg, before)
-    return {"state":"applied","workspace_scope":scope,"backup":str(backup)}
+    return dict(result, state="applied", backup=str(backup))
 
 
 def create_child(parent, name):
@@ -244,6 +261,14 @@ def create_child(parent, name):
                 held.callback(kernel.CloseHandle, handle)
                 safe_local(part)
             (parent / name).mkdir(mode=0o700)
+
+
+def ensure_workspace_child(parent, name):
+    try:
+        create_child(parent, name)
+    except FileExistsError:
+        pass  # Another station may have just created the same authorized directory.
+    return workspace_root(parent / name)
 
 
 def tree_digest(data):
@@ -631,6 +656,7 @@ def commands(sub):
     scope.add_argument("--default-root")
     scope.add_argument("--allow-create", choices=("on","off"))
     scope.add_argument("--dispatch", choices=("headed-auto","manual"))
+    scope.add_argument("--prune-conflicts", action="store_true")
     confirm_args(scope)
     tunnels = sub.add_parser("tunnel").add_subparsers(dest="action", required=True)
     tunnels.add_parser("status")

@@ -26,6 +26,7 @@ from transports import AgentRelay, HttpHub, LocalDir, ReadDeadline, encode, http
 from urllib.parse import urlsplit
 
 TERMINAL = {"ack", "done", "fyi", "blocked"}
+GENERAL_PROJECT = "_general"
 KINDS = TERMINAL | {"task", "question", "answer"}
 WAIT_KINDS = "done,blocked,answer"
 WAIT_INTERVAL = 5
@@ -41,6 +42,10 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "assets" / "config.example.json"
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+class InvalidIncoming(ValueError):
+    """The observed envelope failed validation before any side effect."""
 
 
 def validate_wait(interval, timeout, kinds):
@@ -278,6 +283,8 @@ class Bus:
                          (message_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL)""")
             conn.execute("CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, settled INTEGER NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS confirmed_archives (id TEXT PRIMARY KEY)")
+            conn.execute("CREATE TABLE IF NOT EXISTS parked (id TEXT PRIMARY KEY, reason TEXT NOT NULL, parked_at REAL NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS discarded (id TEXT PRIMARY KEY, reason TEXT NOT NULL, discarded_at REAL NOT NULL)")
             conn.execute("""CREATE TABLE IF NOT EXISTS results
                          (id TEXT PRIMARY KEY, parent TEXT NOT NULL, project TEXT NOT NULL, status TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS linked_posts
@@ -323,6 +330,13 @@ class Bus:
             db.execute("BEGIN IMMEDIATE")
             cfg = self.bound_config()
             before = claim.sha(claim.canonical(cfg))
+            if a.cmd == "project" and a.action == "remove":
+                require(a.alias in cfg["projects"], "Unknown project alias")
+                backup = self.file.with_name(self.file.name + ".bak." + maintenance.stamp())
+                maintenance.atomic(backup, self.file.read_bytes(), new=True, private=True)
+                del cfg["projects"][a.alias]
+                self.replace_config(cfg, before)
+                return {"removed": a.alias, "backup": str(backup)}
             if a.cmd == "project":
                 operations = a.operation or ["review"]
                 require(claim.identifier(a.alias) and len(operations) == len(set(operations))
@@ -346,7 +360,8 @@ class Bus:
             else:
                 require(claim.identifier(a.agent) and a.agent not in ("human", self.me), "Choose a remote peer ID")
                 prior = cfg.setdefault("roster", {}).get(a.agent)
-                require(not prior or a.allow_new_projects is not None, "Contact already exists")
+                require(not prior or any(v is not None for v in (a.allow_new_projects, a.project, a.strengths, a.role)),
+                        "Contact already exists")
                 role = a.role or (prior or {}).get("role", "worker")
                 require(role == ("coordinator" if a.agent == self.coordinator else "worker"),
                         "Peer role must agree with the local coordinator binding")
@@ -357,11 +372,13 @@ class Bus:
                 key = a.agent
                 entry = {"role": role, "strengths": strengths, "projects": projects}
                 if prior:
-                    require(role == prior["role"] and strengths == prior["strengths"] and projects == prior.get("projects", []),
-                            "Toggle new-project addressing separately from contact metadata")
-                    entry = dict(prior)
+                    entry = dict(prior, role=role, strengths=strengths)
+                    if a.project is not None:
+                        entry["projects"] = projects
                 if a.allow_new_projects is not None:
                     entry["allow_new_projects"] = a.allow_new_projects
+                elif not prior and role == "worker":
+                    entry["allow_new_projects"] = True
                 if key not in cfg["agents"]:
                     cfg["agents"].append(key)
                 cfg["roster"][key] = entry
@@ -370,7 +387,8 @@ class Bus:
 
     def can_address_project(self, recipient, project):
         peer = self.roster.get(recipient, {})
-        return (project in self.cfg["projects"] or project in peer.get("projects", []) or
+        return (project == GENERAL_PROJECT and recipient in self.peers or
+                project in self.cfg["projects"] or project in peer.get("projects", []) or
                 self.role == "coordinator" and peer.get("allow_new_projects") is True and maintenance.project_alias(project))
 
     def path(self, name):
@@ -411,6 +429,122 @@ class Bus:
             require(row["channel"] == channel(self.me), "Wrong channel in poll")
             self.remember(row, inbound=True)
         return result
+
+    def visible(self, limit, reply_to=None, include_parked=False):
+        """Keep local holds out of the delivery window without acknowledging them."""
+        with closing(self.connect()) as conn:
+            hidden = {rid for rid, in conn.execute("SELECT id FROM inbox WHERE settled=1 "
+                                                   "AND id NOT IN (SELECT id FROM confirmed_archives)")}
+            if not include_parked:
+                hidden.update(rid for rid, in conn.execute("SELECT id FROM parked"))
+        width = limit + len(hidden)
+        http = isinstance(self.transport, HttpHub)
+        own_channel = channel(self.me)
+        result = self.transport.poll(own_channel, min(width, 200) if http else width, reply_to)
+        rows = []
+        def consider(row):
+            require(row["channel"] == own_channel, "Wrong channel in pending window")
+            if row["id"] not in hidden:
+                self.remember(row, inbound=True)
+                rows.append(row)
+        for row in result["items"]:
+            consider(row)
+        remaining = result["remaining"]
+        if http and remaining and len(rows) < limit:
+            # The v1 Hub exposes the newest pending window via history, without a cursor.
+            newest = self.transport.history(channel=channel(self.me), status="pending", order="desc", limit=200)
+            seen = {r["id"] for r in result["items"]}
+            for row in reversed(newest["items"]):
+                if row["id"] in seen or reply_to is not None and row["reply_to"] != reply_to:
+                    continue
+                consider(row)
+                remaining = max(0, remaining - 1)
+            # A previously seen middle item (including a released hold) has an exact local
+            # thread reference. Verify it is still pending before making it visible.
+            if remaining and len(rows) < limit:
+                seen.update(row["id"] for row in newest["items"])
+                with closing(self.connect()) as conn:
+                    known = conn.execute("SELECT id,envelope,parent FROM inbox JOIN observed USING(id) "
+                                         "WHERE settled=0 AND id NOT IN (SELECT id FROM parked)").fetchall()
+                threads = {}
+                for rid, raw, parent in known:
+                    if rid in seen or reply_to is not None and parent != reply_to:
+                        continue
+                    payload = json.loads(raw)
+                    thread = payload.get("thread_id") if isinstance(payload, dict) else None
+                    if not isinstance(thread, str) or not thread:
+                        continue
+                    if thread not in threads:
+                        items = self.transport.history(channel=own_channel, thread_id=thread, status="pending",
+                                                       order="asc", limit=200)["items"]
+                        threads[thread] = {r["id"]: r for r in items}
+                    if rid in threads[thread]:
+                        consider(threads[thread][rid])
+                        remaining -= 1
+                        if len(rows) == limit or not remaining:
+                            break
+        batch = {"items": rows[:limit], "remaining": remaining + max(0, len(rows) - limit)}
+        if http and remaining and len(rows) < limit:
+            batch["pending_outside_windows"] = remaining
+        return batch
+
+    def park(self, rid, reason):
+        with closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            require(conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone() == (0,),
+                    "Only an observed unsettled inbox item may be parked")
+            conn.execute("INSERT OR REPLACE INTO parked VALUES (?,?,?)", (rid, reason, time.time()))
+        return {"id": rid, "parked": True, "reason": reason}
+
+    def held(self):
+        with closing(self.connect()) as conn:
+            items = []
+            for rid, reason, stamp, raw in conn.execute(
+                    "SELECT id,reason,parked_at,envelope FROM parked JOIN inbox USING(id) "
+                    "JOIN observed USING(id) WHERE settled=0 ORDER BY parked_at,id"):
+                p = json.loads(raw)
+                p = p if isinstance(p, dict) else {}
+                body = p.get("body")
+                body = body if isinstance(body, str) else ""
+                item = {k: p.get(k) for k in ("from", "project", "kind", "operation")}
+                items.append(dict(item, id=rid, reason=reason, parked_at=stamp, body_preview=body[:160],
+                                  body_truncated=len(body) > 160, body_length=len(body)))
+        return {"items": items}
+
+    def retry_held(self, rid):
+        with closing(self.connect()) as conn, conn:
+            require(conn.execute("DELETE FROM parked WHERE id=? AND id IN (SELECT id FROM inbox WHERE settled=0)",
+                                 (rid,)).rowcount == 1, "No unsettled hold for this ID")
+        return {"id": rid, "retried": True}
+
+    def discard(self, ids, reason, held_only=False):
+        ids = list(dict.fromkeys(ids))
+        with closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = []
+            for rid in ids:
+                state = conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone()
+                already = conn.execute("SELECT 1 FROM discarded WHERE id=?", (rid,)).fetchone()
+                require(state == (0,) or already, "Only an observed unsettled inbox item may be discarded")
+                if held_only:
+                    require(already or conn.execute("SELECT 1 FROM parked WHERE id=?", (rid,)).fetchone(),
+                            "No hold for this ID")
+                conn.execute("INSERT OR IGNORE INTO discarded VALUES (?,?,?)", (rid, reason, time.time()))
+                conn.execute("UPDATE inbox SET settled=1 WHERE id=?", (rid,))
+                conn.execute("DELETE FROM parked WHERE id=?", (rid,))
+                if not conn.execute("SELECT 1 FROM confirmed_archives WHERE id=?", (rid,)).fetchone():
+                    pending.append(rid)
+        # One ID per receipt keeps partial archive confirmations attributable after interruption.
+        count, uncertain = 0, []
+        for rid in pending:
+            receipt = self.transport.ack([rid])
+            if receipt.get("acked") == 1:
+                with closing(self.connect()) as conn, conn:
+                    conn.execute("INSERT OR IGNORE INTO confirmed_archives VALUES (?)", (rid,))
+                count += 1
+            else:
+                uncertain.append(rid)
+        return {"discarded": ids, "acked": count, "deleted": 0, "unconfirmed_archives": uncertain}
 
     def annotate(self, rows):
         for row in rows:
@@ -511,6 +645,8 @@ class Bus:
             require(isinstance(origin_chat, str) and 0 < len(origin_chat) <= 256 and origin_chat.strip()
                     and origin_chat.isprintable(), "Invalid local origin chat identifier")
         require(not (parent and rework), "Choose a reply or a rework task")
+        if project is None:
+            project = check(self.lookup(parent or rework)["payload"])["project"] if parent or rework else GENERAL_PROJECT
         require(kind == "blocked" or (reason == "project_blocked" and safety_effect is None),
                 "Block details require kind blocked")
         require(not retry or (kind == "blocked" and parent) or rework, "Confirmed retry needs a linked report or rework")
@@ -590,9 +726,9 @@ class Bus:
                     and origin["project"] == project and origin["operation"] == operation,
                     "Blocked report requires a nonterminal inbox parent in the same project and operation")
         if self.role == "worker":
-            require(to in (None, self.coordinator, origin["from"] if origin else None),
+            require(to in (None, "human", self.coordinator, origin["from"] if origin else None),
                     "Worker blocked recipients are derived locally")
-            recipients = [self.coordinator]
+            recipients = ["human" if to == "human" else self.coordinator]
         else:
             target = origin["from"] if origin else to
             require(target in self.peers and target != self.me and to in (target, None), "Invalid blocked recipient")
@@ -607,8 +743,6 @@ class Bus:
         require(reason != "protected_effect" or effect is not None, "Protected effect must be identified")
         if effect and reason == "project_blocked":
             reason = "protected_effect"
-        if self.role == "worker" and (effect or origin and origin["from"] == self.coordinator):
-            recipients.append("human")
         thread = origin["thread_id"] if origin else str(uuid.uuid4())
         hop = origin["hop"] + 1 if origin else 0
         maximum = min(self.maximum, origin["max_hops"]) if origin else self.maximum
@@ -627,7 +761,7 @@ class Bus:
             receipts[target] = self.post_once(p, parent, retry, origin_chat)["id"]
         return {"id": next(iter(receipts.values())), "ok": True, "recipients": receipts}
 
-    def route(self, row):
+    def validate_incoming(self, row):
         p = check(row["payload"])
         require(p["to"] == self.me and p["from"] in self.peers, "Unknown sender or wrong inbox")
         require(p["max_hops"] <= self.maximum, "Envelope exceeds receiver hop limit")
@@ -650,6 +784,13 @@ class Bus:
                     and prev["project"] == p["project"] and prev["thread_id"] == p["thread_id"]
                     and prev["hop"] + 1 == p["hop"] and p["max_hops"] <= prev["max_hops"],
                     "Invalid reply lineage")
+        return p
+
+    def route(self, row):
+        try:
+            p = self.validate_incoming(row)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InvalidIncoming(str(exc)) from exc
         if p["kind"] in TERMINAL:
             return "notice", None
         if p["kind"] == "task":
@@ -657,6 +798,23 @@ class Bus:
                     not self.allow_worker_tasks and p["from"] not in (self.coordinator, "human")):
                 return "blocked", "unauthorized_task_sender"
         project = self.cfg["projects"].get(p["project"])
+        if p["project"] == GENERAL_PROJECT and GENERAL_PROJECT not in self.cfg["projects"]:
+            scope = self.cfg.get("workspace_scope")
+            if scope is not None:
+                maintenance.validate_scope(scope, self.cfg)
+            if p["from"] not in (scope["senders"] if scope else (self.coordinator, "human")):
+                return "blocked", "project_or_sender_unregistered"
+            if p["operation"] in RESERVED:
+                return "blocked", "protected_effect"
+            if p["operation"] not in (scope["operations"] if scope else ("review", "implement")):
+                return "blocked", "operation_not_allowed"
+            root = maintenance.workspace_root(Path.home() / "agent-bus-workspaces", missing=True)
+            target = maintenance.safe_local(root / GENERAL_PROJECT)
+            if target.exists():
+                maintenance.workspace_root(target)
+            mode = scope["dispatch"] if scope else "headed-auto"
+            return mode, dict(workspace=str(target), scope_root=str(root), will_create=not target.exists(),
+                              dispatch=mode, instruction=maintenance.operation_instruction(p["operation"]))
         if p["project"] not in self.cfg["projects"] and self.cfg.get("workspace_scope"):
             scope = self.cfg["workspace_scope"]
             if p["operation"] in RESERVED:
@@ -708,6 +866,9 @@ class Bus:
             inbox = conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone()
         require(inbox is not None, "Poll this inbox before dispatch")
         if inbox[0]:
+            with closing(self.connect()) as conn:
+                if conn.execute("SELECT 1 FROM discarded WHERE id=?", (rid,)).fetchone():
+                    return {"id": rid, "decision": "discarded", "delivered": False}
             return {"id": rid, "decision": "already-delivered", "delivered": not dry}
         decision, detail = self.route(row)
         p = row["payload"]
@@ -715,11 +876,14 @@ class Bus:
             return dict(detail, id=rid, decision=decision, delivered=False)
         if dry:
             return {"id": rid, "decision": decision, "reason": detail if decision == "blocked" else None, "delivered": False,
-                    **(dict(detail, next=claim.HEADED_GUIDE) if decision == "headed-auto" else {})}
+                    **(dict(detail, next=claim.HEADED_GUIDE) if decision == "headed-auto" else
+                       detail if decision == "manual" and detail else {})}
         fingerprint = envelope_digest(row)
         with closing(self.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone()[0]:
+                if conn.execute("SELECT 1 FROM discarded WHERE id=?", (rid,)).fetchone():
+                    return {"id": rid, "decision": "discarded", "delivered": False}
                 return {"id": rid, "decision": "already-delivered", "delivered": True}
             if decision == "headed-auto":
                 require(self.cfg == self.bound_config(), "Routing changed; reload before handoff")
@@ -736,7 +900,10 @@ class Bus:
                     if not retry:
                         return dict(detail, id=rid, decision="awaiting-handoff", delivered=False)
                 if detail["will_create"]:
-                    maintenance.create_child(Path(detail["scope_root"]), p["project"])
+                    root = maintenance.workspace_root(detail["scope_root"], missing=True)
+                    if not root.exists():
+                        maintenance.ensure_workspace_child(root.parent, root.name)
+                    maintenance.ensure_workspace_child(root, p["project"])
                 maintenance.workspace_root(detail["workspace"])
                 conn.execute("INSERT OR IGNORE INTO handoffs VALUES (?,?,?,NULL)", (p["message_id"],fingerprint,encode(detail)))
                 return dict(detail, id=rid, decision=decision, delivered=False, message_id=p["message_id"],
@@ -761,7 +928,7 @@ class Bus:
                 return {"id": rid, "decision": "already-delivered", "delivered": True}
         if decision == "blocked":
             if p["hop"] + 1 < p["max_hops"]:
-                self.send(p["from"], p["project"], "blocked", p["operation"], detail, parent=rid,
+                self.send(None if self.role == "worker" else p["from"], p["project"], "blocked", p["operation"], detail, parent=rid,
                           reason=detail, retry=retry)
             else:
                 decision = "blocked-at-hop-limit"
@@ -891,7 +1058,8 @@ class Bus:
                     "Outcome send is uncertain; inspect transport history")
             conn.execute("UPDATE results SET status='sending' WHERE id=?", (mid,))
         if p["hop"] + 1 < p["max_hops"]:
-            self.send(p["from"], p["project"], result["kind"], p["operation"], result["body"],
+            target = None if result["kind"] == "blocked" and self.role == "worker" else p["from"]
+            self.send(target, p["project"], result["kind"], p["operation"], result["body"],
                       parent=row["id"], message_id=str(uuid.uuid5(uuid.UUID(mid), "project-result")),
                       safety_effect=effect)
         with closing(self.connect()) as conn, conn:
@@ -902,6 +1070,8 @@ class Bus:
             waiting = conn.execute("SELECT r.id,r.parent,r.project FROM results r JOIN deliveries d "
                                    "ON r.id=d.message_id WHERE r.status='waiting' AND d.status='delivered'").fetchall()
         for mid, parent, project in waiting:
+            if project not in self.cfg["projects"]:
+                continue  # Only a currently registered binding can authorize reading project results.
             path = self.result_path(self.cfg["projects"][project], mid)
             if path.is_file():
                 with path.open("rb") as src:
@@ -914,6 +1084,9 @@ class Bus:
         with closing(self.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             for rid in ids:
+                require(not conn.execute("SELECT 1 FROM discarded WHERE id=?", (rid,)).fetchone(),
+                        "Operator discard recorded; use ack --discard to reconcile")
+                conn.execute("DELETE FROM parked WHERE id=?", (rid,))
                 changed = conn.execute("UPDATE inbox SET settled=1 WHERE id=?", (rid,)).rowcount
                 require(changed == 1, "Only acknowledge rows polled from this inbox")
                 row = self.lookup(rid)
@@ -1192,7 +1365,9 @@ def cli():
     hc = sub.add_parser("harness-check", help="Inspect local CLI and project acceptance without dispatch")
     hc.add_argument("--harness", choices=sorted(HARNESSES), required=True)
     hc.add_argument("--project", help="Inspect one local project binding and its acceptance receipt")
-    project = sub.add_parser("project").add_subparsers(dest="action", required=True).add_parser("add", allow_abbrev=False)
+    projects = sub.add_parser("project").add_subparsers(dest="action", required=True)
+    projects.add_parser("remove").add_argument("--alias", required=True)
+    project = projects.add_parser("add", allow_abbrev=False)
     project.add_argument("--alias", required=True)
     project.add_argument("--workspace", type=Path, required=True)
     project.add_argument("--sender", action="append", required=True)
@@ -1207,7 +1382,7 @@ def cli():
     peer.add_argument("--allow-new-projects", action=argparse.BooleanOptionalAction)
     send = sub.add_parser("send")
     send.add_argument("--to", help="Recipient; derived locally for worker blocked reports")
-    send.add_argument("--project", required=True)
+    send.add_argument("--project", help="Defaults to the parent project or _general")
     body = send.add_mutually_exclusive_group(required=True)
     body.add_argument("--body", action=BodySource, help="Text, or - for exact UTF-8 stdin")
     body.add_argument("--body-file", type=Path, action=BodySource, help="Read exact UTF-8 file contents")
@@ -1236,12 +1411,25 @@ def cli():
         s.add_argument("--limit", type=int, default=50)
         if name != "poll":
             s.add_argument("--interval", type=float, default=5)
+        if name == "watch":
+            s.add_argument("--include-parked", action="store_true")
         if name == "daemon":
             s.add_argument("--once", action="store_true")
         else:
             s.add_argument("--reply-to")
     ack = sub.add_parser("ack")
     ack.add_argument("ids", nargs="+")
+    ack.add_argument("--discard", action="store_true")
+    ack.add_argument("--reason")
+    park = sub.add_parser("park")
+    park.add_argument("id")
+    park.add_argument("--reason", default="operator hold")
+    held = sub.add_parser("held").add_subparsers(dest="action", required=True)
+    held.add_parser("list")
+    held.add_parser("retry").add_argument("id")
+    discard = held.add_parser("discard")
+    discard.add_argument("id")
+    discard.add_argument("--reason", default="operator discard")
     ack.add_argument("--handoff-receipt", help="Confirmed receiving project chat or host receipt")
     d = sub.add_parser("dispatch")
     d.add_argument("id")
@@ -1289,7 +1477,8 @@ def main(a):
             dst.write(EXAMPLE.read_bytes())
         return {"created": str(a.config)}
     wait = send_wait_options(a) if a.cmd == "send" else None
-    bus = Bus(a.config, a.cmd in ("project", "peer") or a.cmd == "history" and bool(a.message_id),
+    bus = Bus(a.config, a.cmd in ("project", "peer", "park") or a.cmd == "held" and a.action != "discard"
+              or a.cmd == "history" and bool(a.message_id),
               reader=a.cmd == "wait-reply")
     if a.cmd in ("project", "peer"):
         return bus.add_local(a)
@@ -1356,15 +1545,33 @@ def main(a):
         bus.annotate(result["items"])
         return result
     if a.cmd == "ack":
+        if a.discard:
+            require(not a.handoff_receipt, "Choose discard or a handoff receipt")
+            return bus.discard(a.ids, a.reason or "operator discard")
+        require(a.reason is None, "An archive reason requires --discard")
         return bus.ack(a.ids, a.handoff_receipt)
+    if a.cmd == "park":
+        return bus.park(a.id, a.reason)
+    if a.cmd == "held":
+        if a.action == "list":
+            return bus.held()
+        if a.action == "retry":
+            return bus.retry_held(a.id)
+        return bus.discard([a.id], a.reason, held_only=True)
     if a.cmd == "dispatch":
         return bus.deliver(a.id, a.dry_run, a.retry_confirmed_undelivered)
+    last_window_warning = None
     while True:
         if a.cmd == "daemon":
             enrollment.automatic(bus)
         if a.cmd in ("daemon", "watch"):
             bus.collect_results()
-        batch = bus.poll(a.limit, getattr(a, "reply_to", None))
+        batch = bus.visible(a.limit, getattr(a, "reply_to", None), getattr(a, "include_parked", False))
+        outside = batch.get("pending_outside_windows")
+        if outside and outside != last_window_warning and a.cmd != "poll":
+            print(json.dumps({"pending_outside_windows": outside, "action": "Review held list to free a pending window"}),
+                  file=sys.stderr, flush=True)
+        last_window_warning = outside
         if a.cmd == "poll" or a.cmd == "watch" and batch["items"]:
             bus.annotate(batch["items"])
             return batch
@@ -1372,15 +1579,19 @@ def main(a):
             for row in batch["items"]:
                 if enrollment.human_control(bus, row):
                     continue
-                result = bus.deliver(row["id"], headed=False)
+                try:
+                    result = bus.deliver(row["id"], headed=False)
+                except InvalidIncoming as exc:
+                    output(bus.park(row["id"], str(exc)))
+                    continue
                 if result["delivered"]:
                     result["archive"] = bus.ack([row["id"]])
+                elif result["decision"] != "discarded":
+                    result = bus.park(row["id"], result.get("reason") or result.get("decision") or "unroutable")
                 output(result)
-                if not result["delivered"]:
-                    raise ValueError("Manual inbox item awaits operator receipt")
             if a.once:
                 return {"processed": len(batch["items"])}
-        if a.cmd == "watch" or not batch["remaining"]:
+        if a.cmd == "watch" or not batch["items"] or not batch["remaining"]:
             time.sleep(a.interval)
 
 

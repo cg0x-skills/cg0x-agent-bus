@@ -367,7 +367,7 @@ INBOX_USAGE = (
     "\n```text\n请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。\n```\n\n"
     "执行者在登记的项目聊天里工作和回报：完成后向原发件人回复 done，遇到高风险先暂停并上报 blocked。"
     "两种回报都用 `--reply-to <来信传输ID>` 关联原任务。Worker 的 blocked 默认送负责人；"
-    "原任务来自负责人或触及安全红线时另送 human。新发现的红线用 `--safety-effect` 标明。"
+    "显式指定 --to human 时只送 human。新发现的红线用 `--safety-effect` 标明。"
     "项目执行者直接向 Master 回报，等待本地人工确认前先发 blocked，获准完成后对同一原信发 done。"
     "Master 派单首选一次调用 bus.py --config CONFIG send ... --wait-reply；超时后用 wait-reply --reply-to TASK_ID 续等；"
     "收到 blocked 后可加 --after-id BLOCKED_ID 续等。"
@@ -376,11 +376,11 @@ INBOX_USAGE = (
 
 SCOPE_GUIDE = ("安装收尾或首次接单前运行 workspace suggest，结合本机项目给出 2～3 个编号选项，含手动登记。"
                "操作者选定后按确认的根目录、发件人和常规操作执行 workspace scope ... --apply。"
-               "需要向新项目派单的 Master 在本机用 peer add --allow-new-projects 为该 Worker 开启寻址。")
+               "选一个存放项目的根目录，后续任务会自动落到里面的对应工程；不选也没关系，我会在 <默认路径> 建个默认工作区兜底。 Master 为新 Worker 默认开启新项目寻址。")
 
 HEADED_GUIDE = ("先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
                 "复用或创建该目录的项目聊天，通过宿主跨聊天转交来信 ID 和本机登记的操作。"
-                "仅在项目接单后执行 ack ID --handoff-receipt 项目回执。manual 或未授权项目保持 pending。"
+                "看门铁律：阻塞 watch --interval 5，收到信后尝试派发。项目接单后 ack ID --handoff-receipt RECEIPT；暂时无法转交则 park ID --reason 原因。对有资格回复且未到 hop 上限的原信，关联上报 blocked，Worker 默认送负责人。处理完同批后立即重新阻塞 watch --interval 5。"
                 "awaiting-handoff 时先核对此前投递，防止重复开聊。")
 
 

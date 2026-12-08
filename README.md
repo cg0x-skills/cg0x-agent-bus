@@ -31,6 +31,12 @@ macOS 或 Linux 上可将 `python` 换成 `python3`。也可让支持技能的�
 
 安装收尾运行 `workspace suggest` 查看本机候选目录。在 `workspace scope` 中选择允许访问的根目录、发件人和操作，先加 `--dry-run` 查看，再用 `--apply` 保存。新作用域默认提供只读评审 `review` 和常规开发 `implement`；已有授权保留原设置。只需要评审时显式选 `--operation review`。修改凭据、删除数据、公开外发等动作仍由人类单独决定。[工作区权限](references/protocol.md)
 
+## 暂存与通用任务
+
+Inbox 暂时无法转交时，用 `park ID --reason 原因` 暂存并继续监听。`held list` 查看原因，`held retry ID` 让信件重新参与派发。操作员确认丢弃后，可用 `held discard ID` 归档。HTTP Hub 的待处理队列有读取窗口，极端积压的诊断和恢复方法见[协议](references/protocol.md#local-holds-and-general-tasks)。
+
+发送独立任务时省略 `--project` 可使用 `_general`，回复和返工会继承父信项目。通用任务默认在个人主目录的 `agent-bus-workspaces/_general` 中转交。接收端按本机权限决定是否接单。
+
 ## 在派单聊天里等回执
 
 Master 用一次命令发单并等待。把示例中的配置、收件人和项目换成已登记的值。
