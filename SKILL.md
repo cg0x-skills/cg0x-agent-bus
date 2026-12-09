@@ -36,7 +36,7 @@ Master Node（主节点）和 Worker Node（工作节点）是机器的频道身
 
 缺少无头 CLI 也可立即盲入网。**守信半自动模式**支持主动收发、回复和独立 Inbox 的 watch，由操作员把任务转交给登记项目。需要后台自动派单时，先运行 `python -I -B -X utf8 scripts/bus.py harness-check --harness NAME`，无需已有配置。
 
-按体检提供的官方入口向人类展示平台命令、安装来源及影响，取得明确同意后才安装，由用户完成账号登录授权。按指南核对帮助、配置受控适配器，验收任务、结果和归档，再用 `--config FILE harness-check --harness NAME --project ALIAS` 核对**全自动无头模式**。安装目录、各家当前能力及验收字段见[宿主指南](references/harness-adapters.md#workbuddy-deepseek-harness-zcode-and-kimi)。
+按体检提供的官方入口向人类展示安装来源及影响，取得明确同意后才安装，由用户完成账号登录授权。按指南核对帮助、配置受控适配器，验收任务、结果和归档，再用 `--config FILE harness-check --harness NAME --project ALIAS` 核对**全自动无头模式**。原生 Claude Code 使用 `--harness claude`。[Claude Code](references/harness-adapters.md#claude-code) · [其他宿主](references/harness-adapters.md#workbuddy-deepseek-harness-zcode-and-kimi)
 
 有些代理终端会在命令退出时回收整棵进程树，`setup` 返回的 PID 只证明当时已启动。本机 Hub 需要常驻时，用守护进程或 OS 服务运行 `assets/hub_server.py`，沿用输出中的 `local_hub_directory`、原端口和受保护的凭据。待原终端退出，再从独立进程执行 `doctor`。[常驻方式](references/harness-adapters.md#keeping-the-local-hub-running)
 

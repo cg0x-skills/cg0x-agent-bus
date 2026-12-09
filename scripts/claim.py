@@ -391,6 +391,11 @@ def standby_guide(config, skill_root, *, created=False, harness=None):
     watch = [sys.executable, "-I", "-B", "-X", "utf8", str(Path(skill_root) / "scripts/bus.py"),
              "--config", str(config), "watch"]
     purpose = "Mailroom（传达室）只负责守信、分拣、暂存、转交到登记项目及归档；Executor 执行项目任务。工作节点采用带头值守时需要此窗口，主节点按需启用。展示名随时可改。"
+    if harness == "claude":
+        guide = ("Claude Code 可在独立终端运行 watch 或按需 poll。后台派单请先验收项目绑定的原生 claude 适配器，"
+                 "经操作员确认后，在 Claude 会话外用 OS daemon 单独守信。")
+        return dict(state="guidance_only", recommended_title=None, watch_argv=watch, launch_prompt=guide,
+                    original_chat=guide + SCOPE_GUIDE)
     if harness == "deepseek-harness":
         guidance = ("DeepSeek Harness 0.2.1.0 缺少退出唤醒、跨会话派活和程序化建聊置顶。"
                     "禁止用作常驻带头 Inbox；循环 job_output 每约 10 分钟唤醒模型并消耗 token。"

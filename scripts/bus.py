@@ -372,6 +372,131 @@ def deepseek_argv(adapter):
     return [str(exe), "--expose-internals", str(entry), "--profile", "headless", "-"]
 
 
+CLAUDE_PERMISSION_MODES = ("plan", "dontAsk", "acceptEdits", "auto")
+CLAUDE_RESULT_SCHEMA = json.dumps({
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["agent_bus_result", "message_id", "kind", "body"],
+    "properties": {
+        "agent_bus_result": {"type": "integer", "const": 1},
+        "message_id": {"type": "string"},
+        "kind": {"type": "string", "enum": ["done", "answer", "blocked"]},
+        "body": {"type": "string"},
+        "safety_effect": {"type": "string", "enum": sorted(RESERVED)},
+    },
+}, separators=(",", ":"))
+CLAUDE_SETTING_SOURCES = ("user", "project", "local")
+CLAUDE_ADAPTER_KEYS = {"type", "executable", "permission_mode", "model", "settings", "setting_sources",
+                       "allowed_tools", "disallowed_tools", "add_dirs", "max_budget_usd", "no_session_persistence",
+                       "timeout_seconds"}
+
+
+def claude_binary_name(path):
+    path = Path(path)
+    if os.name == "nt":
+        return path.name.casefold() == "claude.exe"
+    if path.name == "claude":
+        return True
+    if path.name == "claude.exe":
+        return path.parent.name == "bin" and path.parent.parent.name == "claude-code"
+    version = path.name
+    return (path.parent.name == "versions" and path.parent.parent.name == "claude"
+            and 0 < len(version) <= 64 and version[0] in "0123456789"
+            and all(c.isascii() and (c.isalnum() or c in ".-_+") for c in version))
+
+
+def claude_argv(adapter, config_dir):
+    require(isinstance(adapter, dict) and set(adapter) <= CLAUDE_ADAPTER_KEYS, "Invalid Claude adapter configuration")
+    raw = adapter.get("executable")
+    require(isinstance(raw, str) and raw.strip(), "Configure an absolute native Claude executable")
+    exe = Path(raw)
+    require(exe.is_absolute() and claude_binary_name(exe) and native_file(exe), "Configure an absolute native Claude executable")
+    mode = adapter.get("permission_mode", "dontAsk")
+    require(mode in CLAUDE_PERMISSION_MODES, "Unsupported Claude permission_mode")
+    args = [str(exe), "-p", "--output-format", "json", "--json-schema", CLAUDE_RESULT_SCHEMA, "--permission-mode", mode]
+    if "model" in adapter:
+        model = adapter["model"]
+        require(isinstance(model, str), "Invalid Claude model")
+        model = model.strip()
+        require(0 < len(model) <= 160 and not model.startswith("-") and model.isprintable()
+                and not any(c.isspace() for c in model), "Invalid Claude model")
+        args += ["--model", model]
+
+    def configured_path(value):
+        require(isinstance(value, str) and value.strip(), "Expected a configured local path")
+        path = config_dir / Path(value).expanduser()
+        require(local_file_path(path), "Expected a local path without links or traversal")
+        return path.resolve()
+
+    if "settings" in adapter:
+        path = configured_path(adapter["settings"])
+        require(path.is_relative_to(config_dir.resolve()) and path.is_file(), "Choose a settings file inside the configuration directory")
+        args += ["--settings", str(path)]
+    if "setting_sources" in adapter:
+        sources = adapter["setting_sources"]
+        if isinstance(sources, str):
+            sources = sources.split(",")
+        require(isinstance(sources, list) and sources and all(isinstance(s, str) for s in sources), "Invalid setting_sources")
+        sources = [s.strip() for s in sources]
+        require(all(s in CLAUDE_SETTING_SOURCES for s in sources) and len(set(sources)) == len(sources), "Invalid setting_sources")
+        args += ["--setting-sources", ",".join(sources)]
+    for key, flag in (("allowed_tools", "--allowedTools"), ("disallowed_tools", "--disallowedTools")):
+        if key in adapter:
+            items = adapter[key]
+            require(isinstance(items, list) and items, "Expected a nonempty Claude tool list")
+            for item in items:
+                require(isinstance(item, str) and 0 < len(item) <= 256 and item == item.strip()
+                        and item.isprintable() and not item.startswith("-") and "," not in item, "Invalid Claude tool rule")
+            args += [flag, ",".join(items)]
+    if "add_dirs" in adapter:
+        dirs = adapter["add_dirs"]
+        require(isinstance(dirs, list) and dirs, "Expected configured Claude directories")
+        for entry in dirs:
+            path = configured_path(entry)
+            require(path.is_dir(), "Claude add_dirs entry must be a directory")
+            args += ["--add-dir", str(path)]
+    for key, limit in (("max_budget_usd", 1000), ("timeout_seconds", 86400)):
+        if key in adapter:
+            value = adapter[key]
+            require(type(value) in (int, float) and 0 < value <= limit, "Invalid Claude " + key)
+            if key == "max_budget_usd":
+                args += ["--max-budget-usd", str(value)]
+    persist_off = adapter.get("no_session_persistence", False)
+    require(type(persist_off) is bool, "no_session_persistence must be boolean")
+    if persist_off:
+        args.append("--no-session-persistence")
+    return args
+
+
+def parse_claude_result(raw):
+    outer_error = "Claude Code did not return a valid result envelope; inspect receipt before retry"
+    try:
+        outer = json.loads(raw.decode("utf-8"), object_pairs_hook=distinct_fields)
+    except ValueError:
+        raise ValueError(outer_error) from None
+    require(isinstance(outer, dict) and outer.get("type") == "result", outer_error)
+    require(outer.get("is_error") is False, "Claude Code returned an error result; inspect receipt before retry")
+    invalid = "Headless answer lacks a structured project result; inspect receipt before retry"
+    structured = outer.get("structured_output")
+    if structured is not None:
+        require(isinstance(structured, dict) and "agent_bus_result" in structured, invalid)
+        return structured
+    body = outer.get("result")
+    require(isinstance(body, str) and body.strip(), invalid)
+    body = body.strip()
+    if body.startswith("```"):
+        lines = body.splitlines()
+        require(len(lines) >= 3 and lines[0].strip().lower() in ("```", "```json") and lines[-1].strip() == "```"
+                and all("```" not in line for line in lines[1:-1]), invalid)
+        body = "\n".join(lines[1:-1])
+    try:
+        reply = json.loads(body, object_pairs_hook=distinct_fields)
+    except ValueError:
+        raise ValueError(invalid) from None
+    require(isinstance(reply, dict) and "agent_bus_result" in reply, invalid)
+    return reply
+
+
 def check(p):
     fields = {"version", "message_id", "thread_id", "from", "to", "project", "kind",
               "operation", "body", "artifact_ref", "hop", "max_hops"}
@@ -1019,6 +1144,8 @@ class Bus:
                                        instruction=op.get("instruction", maintenance.operation_instruction(p["operation"])))
         if project.get("adapter", {}).get("type") == "deepseek-harness":
             deepseek_argv(project["adapter"])
+        if project.get("adapter", {}).get("type") == "claude":
+            claude_argv(project["adapter"], self.file.parent)
         return "dispatch", (project, op)
 
     def scoped_route(self, row, roots, scope, target_project, create_project, preview):
@@ -1170,7 +1297,8 @@ class Bus:
         elif decision == "dispatch":
             project, op = detail
             receipt = self.adapter(project, op, row)
-            (self.state / (uid(p["message_id"]) + ".receipt")).write_bytes(receipt)
+            if project["adapter"]["type"] != "claude":
+                (self.state / (uid(p["message_id"]) + ".receipt")).write_bytes(receipt)
         if decision.startswith("blocked") and detail == "project_or_sender_unregistered":
             # Block notifications have their own durable idempotency key. A later binding can resume delivery.
             with closing(self.connect()) as conn, conn:
@@ -1200,7 +1328,11 @@ class Bus:
                        ", ".join(sorted(RESERVED)) + ". "
                        "Allowed result kinds: done, answer, blocked. Use this JSON shape: " +
                        json.dumps(example))
-        if mode == "deepseek-harness" or mode == "codex" and a["mode"] == "exec":
+        if mode == "claude":
+            prompt += ("\nReturn ONLY a single JSON object matching the schema (no prose outside JSON). "
+                       "Use kind 'done' when a task completes, 'answer' when answering a question, "
+                       "and 'blocked' before any protected effect. " + instruction)
+        elif mode == "deepseek-harness" or mode == "codex" and a["mode"] == "exec":
             prompt += "\nReturn the result as a single JSON object on stdout. " + instruction
         elif mode == "antigravity" or mode == "codex" and a["mode"] == "queue":
             target = self.result_path(project, mid)
@@ -1222,6 +1354,8 @@ class Bus:
             data = encode(row)
         elif mode == "deepseek-harness":
             args, data = deepseek_argv(a), prompt.encode("utf-8")
+        elif mode == "claude":
+            args, data = claude_argv(a, self.file.parent), prompt.encode("utf-8")
         elif mode == "codex":
             exe = a["executable"]
             if a["mode"] == "exec":
@@ -1250,8 +1384,12 @@ class Bus:
                                 timeout=a.get("timeout_seconds", 300))
         if result.stderr:
             (self.state / (mid + ".stderr")).write_bytes(result.stderr)
+        if mode == "claude":
+            maintenance.atomic(self.state / (mid + ".receipt"), result.stdout, private=True)
         require(result.returncode == 0, f"Adapter exited {result.returncode}; inspect delivery outcome")
-        if mode in ("command", "deepseek-harness") or mode == "codex" and a["mode"] == "exec":
+        if mode == "claude":
+            self.forward_result(row, parse_claude_result(result.stdout))
+        elif mode in ("command", "deepseek-harness") or mode == "codex" and a["mode"] == "exec":
             try:
                 reply = json.loads(result.stdout.decode("utf-8"), object_pairs_hook=distinct_fields)
             except (UnicodeError, json.JSONDecodeError):
@@ -1363,6 +1501,9 @@ class Bus:
 
 # Public product metadata. Installation guidance is display text, never an argv.
 HARNESSES = {
+    "claude": ("claude", ["https://code.claude.com/docs/en/overview", "https://code.claude.com/docs/en/headless"],
+               "经人类确认后使用官方原生安装。Windows 绑定 .local/bin/claude.exe 或 npm 包的 bin/claude.exe，拒绝脚本入口。"
+               "macOS/Linux 用 realpath 核对实际原生文件。审阅 -p、--output-format、--json-schema 与 --permission-mode，验收 structured_output 回执。"),
     "workbuddy": ("codebuddy", ["https://cloud.tencent.com/document/product/1831/137000",
                                 "https://www.workbuddy.ai/docs/cli/headless"],
                   "人类确认后按腾讯安装页选择 Windows PowerShell 安装器 https://copilot.tencent.com/cli/install.ps1 或 macOS/Linux 安装器 https://copilot.tencent.com/cli/install.sh；也可选 npm install -g @tencent-ai/codebuddy-code。核对 codebuddy --version 和 codebuddy --help 中的 -p。"),
@@ -1428,7 +1569,8 @@ def probe_cli(name, pin, token_env):
     basename = program + (".exe" if os.name == "nt" else "")
     if pin.get("executable"):
         exe = Path(pin["executable"])
-        if (exe.name.casefold() != basename.casefold() or not native_file(exe)
+        valid_name = claude_binary_name(exe) if name == "claude" else exe.name.casefold() == basename.casefold()
+        if (not valid_name or not native_file(exe)
                 or disk_digest(exe) != pin.get("sha256") or not pin.get("help_sha256")):
             return "unavailable", "本地原生 CLI 身份或帮助校验资料不匹配。", None
         # Only an operator-reviewed, standalone, side-effect-free help entry may be pinned.
@@ -1437,7 +1579,7 @@ def probe_cli(name, pin, token_env):
         closed = str(exe / "no-profile")
         for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR",
                     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
-                    "CODEX_HOME", "DSH_HOME", "CODEBUDDY_CONFIG_DIR", "KIMI_CODE_HOME"):
+                    "CODEX_HOME", "DSH_HOME", "CODEBUDDY_CONFIG_DIR", "KIMI_CODE_HOME", "CLAUDE_CONFIG_DIR"):
             env[key] = closed
         for key in list(env):
             if key.casefold() == token_env.casefold():
@@ -1468,8 +1610,27 @@ def probe_cli(name, pin, token_env):
 
     # PATH locates candidates only. Never execute a path-discovered namesake or a script shim.
     folders = [Path(p) for p in os.get_exec_path() if p and local_file_path(p)]
-    if name in ("kimi", "workbuddy", "antigravity"):
+    if name in ("kimi", "workbuddy", "antigravity", "claude"):
         folders.append(Path.home() / ".local/bin")
+    if name == "claude":
+        if os.name == "nt" and os.environ.get("APPDATA"):
+            folders.append(Path(os.environ["APPDATA"]) / "npm/node_modules/@anthropic-ai/claude-code/bin")
+        if sys.platform == "darwin":
+            folders.extend([Path("/opt/homebrew/bin"), Path("/usr/local/bin")])
+            versions = Path.home() / ".local/share/claude/versions"
+            if local_file_path(versions) and versions.is_dir() and any(
+                    claude_binary_name(p) and local_file_path(p) and p.is_file() for p in versions.iterdir()):
+                return "unavailable", "发现版本文件，需核实原生文件与无头帮助后绑定。", None
+        if os.name != "nt":
+            for folder in folders:
+                entry = folder / program
+                if local_file_path(folder) and entry.is_symlink():
+                    try:
+                        target = entry.resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if local_file_path(target) and target.is_file():
+                        return "unavailable", "发现符号链接，需核实并绑定原生文件的实际路径。", None
     if os.name == "nt" and name in ("workbuddy", "antigravity"):
         folders.append(Path(os.environ.get("LOCALAPPDATA", "")) / program / "bin")
     names = (basename, program + ".cmd", program + ".ps1") if os.name == "nt" else (basename,)
@@ -1497,12 +1658,14 @@ def project_acceptance(bus, name, alias, exe, pin, report):
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             return
         binary = Path(argv[0])
-    elif name == mode and mode in ("codex", "deepseek-harness") and exe == Path(adapter["executable"]):
+    elif name == mode and mode in ("codex", "deepseek-harness", "claude") and exe == Path(adapter["executable"]):
         if mode == "codex":
             if adapter.get("mode") == "queue":
                 uid(adapter["thread"])
             elif adapter.get("mode") != "exec" or adapter.get("sandbox", "read-only") not in ("read-only", "workspace-write"):
                 return
+        elif mode == "claude":
+            claude_argv(adapter, bus.file.parent)
         else:
             deepseek_argv(adapter)
         binary = exe

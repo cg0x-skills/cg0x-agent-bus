@@ -2,6 +2,24 @@
 
 The receiving machine owns the binding between each project, its real workspace, approved operation instructions, and its adapter. Keep configuration outside writable project checkouts. Give the worker access only to the project and the inbox data required for its tasks. A sender supplies none of these bindings. Match host workspace trust and permissions before setting `workspace_trusted` to true. If a host denies access, keep the message pending for operator review.
 
+## Claude Code
+
+Bind `adapter.type` to `claude` in the receiver's trusted project configuration. Set `executable` to the reviewed absolute native binary. On Windows use the installed `claude.exe` in the user's `.local/bin` directory or the npm package's `node_modules/@anthropic-ai/claude-code/bin/claude.exe`. PowerShell and batch shims cannot preserve this invocation contract. On macOS/Linux inspect the launcher with `realpath` and bind the actual Mach-O or ELF file. Supported layouts include a Homebrew or standalone `claude`, the native installer's `.local/share/claude/versions/<version>`, and npm's `claude-code/bin/claude.exe`. Review and rebind versioned paths after an update. [Official setup](https://code.claude.com/docs/en/overview)
+
+The adapter starts in the registered workspace with UTF-8 stdin, print mode and JSON output. The operator controls the following optional fields:
+
+| Field | Value |
+| --- | --- |
+| `permission_mode` | Defaults to `dontAsk`. Use `plan`, `dontAsk`, `acceptEdits` or `auto` as supported by the reviewed CLI. Host and OS permissions still apply. |
+| `model`, `settings`, `setting_sources` | One model identifier, a local settings file under the station configuration directory, and a comma-separated string or array drawn from `user`, `project`, `local`. |
+| `allowed_tools`, `disallowed_tools` | Nonempty lists of single-line CLI tool rules. Each item must be free of commas and leading dashes. |
+| `add_dirs` | Explicit existing local directories. Relative paths use the station configuration directory. Linked paths and parent traversal are rejected. Grant only directories the project needs. |
+| `timeout_seconds`, `max_budget_usd`, `no_session_persistence` | Positive timeout up to 86400 seconds (default 300), optional positive budget up to 1000 USD, and an optional boolean. |
+
+Run `harness-check --harness claude` to inspect readiness. Pin the native and reviewed help digests after verifying support for `-p`, `--output-format json`, `--json-schema` and the selected permissions. Run an authorized task, verify its linked `done` and archive, then check the recorded acceptance with `--project ALIAS`. The receiver uses `structured_output` when present and non-null. Inspect the raw receipt if the object fails validation. [Result contract](protocol.md)
+
+Use a terminal for `watch` or `poll`. For unattended delivery start the accepted station's `daemon` outside a nested Claude session, under Task Scheduler or a macOS LaunchAgent with a clean supervisor environment. [Programmatic usage](https://code.claude.com/docs/en/headless)
+
 ## Antigravity
 
 Open a new local Chat with the project selector cleared. Use the recommended initial title **📮 Agent Bus Inbox** and pin the chat. Its sole job is to start a background terminal command, process arrivals and re-arm waiting. Provide the receiving configuration path and a single instruction to run `python -X utf8 scripts/bus.py --config CONFIG watch` as a background task. On the host's terminal-completion notification, take each transport ID, run dispatch and acknowledge only successful delivery. 看门铁律：阻塞 watch --interval 5，收到信后尝试派发。项目接单后 ack ID --handoff-receipt RECEIPT；暂时无法转交则 park ID --reason 原因。对有资格回复且未到 hop 上限的原信，关联上报 blocked，Worker 默认送负责人。处理完同批后立即重新阻塞 watch --interval 5。 A background task must actually report completion to the chat; otherwise use a supervised daemon. Avoid periodic LLM prompts.

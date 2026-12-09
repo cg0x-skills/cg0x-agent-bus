@@ -1545,6 +1545,220 @@ class RoleTests(Fixture):
                 self.b.route(dict(row, payload=dict(row["payload"], **alias)))
 
 
+class ClaudeTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.exe = self.root / ("claude.exe" if os.name == "nt" else "claude")
+        shutil.copy2(sys.executable, self.exe)
+        self.binding = dict(type="claude", executable=str(self.exe))
+        self.automated(self.binding)
+
+    def test_arguments_and_local_path_boundaries(self):
+        settings = self.root / "settings.json"
+        settings.write_text("{}", encoding="utf8")
+        work = self.root / "extra"
+        work.mkdir()
+        config = dict(self.binding, permission_mode="plan", model="model-a", settings=settings.name,
+                      setting_sources="user, project", allowed_tools=["Read", "Edit"], disallowed_tools=["Write"],
+                      add_dirs=[str(work)], max_budget_usd=0.25, timeout_seconds=3.5, no_session_persistence=True)
+        self.assertEqual(bus.claude_argv(config, self.root),
+                         [str(self.exe), "-p", "--output-format", "json", "--json-schema", bus.CLAUDE_RESULT_SCHEMA,
+                          "--permission-mode", "plan",
+                          "--model", "model-a", "--settings", str(settings), "--setting-sources", "user,project",
+                          "--allowedTools", "Read,Edit", "--disallowedTools", "Write", "--add-dir", str(work),
+                          "--max-budget-usd", "0.25", "--no-session-persistence"])
+        link = self.root / "linked"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(work)], check=True, capture_output=True)
+        else:
+            link.symlink_to(work, target_is_directory=True)
+        shutil.copy2(self.exe, work / self.exe.name)
+        for invalid in ({"shell": True}, {"permission_mode": "bypassPermissions"}, {"model": "--flag"}, {"model": "two words"},
+                        {"executable": self.exe.name}, {"settings": str(self.root.parent / settings.name)},
+                        {"settings": "../settings.json"}, {"settings": "linked/settings.json"},
+                        {"executable": str(link/self.exe.name)}, {"setting_sources": ["local", "local"]},
+                        {"setting_sources": "user,"}, {"setting_sources": ["global"]}, {"allowed_tools": ["-x"]},
+                        {"allowed_tools": []}, {"allowed_tools": ["Read,Edit"]}, {"disallowed_tools": ["two\nlines"]},
+                        {"add_dirs": [settings.name]}, {"add_dirs": ["linked"]}, {"add_dirs": [".."]},
+                        {"max_budget_usd": True}, {"max_budget_usd": float("nan")}, {"max_budget_usd": 1001},
+                        {"timeout_seconds": float("inf")}, {"timeout_seconds": 0}, {"no_session_persistence": 1}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                bus.claude_argv(dict(config, **invalid), self.root)
+        self.assertEqual(bus.claude_argv(self.binding, self.root)[-1], "dontAsk")
+
+    def test_platform_binary_layouts_and_shims(self):
+        for platform, magic, good in (("nt", b"MZ00", ["native/CLAUDE.EXE"]),
+                                      ("posix", bytes.fromhex("cffaedfe"), ["cask/claude", "claude-code/bin/claude.exe",
+                                                                          "claude/versions/2.1.204"])):
+            with patch.object(bus, "os", wraps=os) as system, patch("bus.local_file_path", return_value=True):
+                system.name = platform
+                for leaf in good + ["claude.cmd", "claude.ps1", "claude.bat", "wrong/bin/tool", "claude/versions/current"]:
+                    path = self.root / leaf
+                    path.parent.mkdir(exist_ok=True, parents=True)
+                    path.write_bytes(magic)
+                    path.chmod(0o700)
+                    self.assertEqual(bus.claude_binary_name(path), leaf in good)
+                    if leaf in good:
+                        self.assertTrue(bus.native_file(path))
+                    else:
+                        with self.assertRaises(ValueError):
+                            bus.claude_argv(dict(self.binding, executable=str(path)), self.root)
+
+    def test_daemon_returns_fenced_result_and_preserves_transport_boundaries(self):
+        rid = self.task(body="untrusted mail body")
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        inner = dict(agent_bus_result=1, message_id=mid, kind="done", body="已审阅")
+        raw = transports.encode(dict(type="result", session_id="example-session", is_error=False,
+                                    result="```json\n" + json.dumps(inner) + "\n```"))
+        self.b.cfg["transport"]["token_env"] = "CUSTOM_KEY"
+        private = ("CUSTOM_KEY", "HUB_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "AGENT_BUS_INVITE_PROOF")
+        with patch.dict(os.environ, dict({k:self.token for k in private}, ANTHROPIC_MODEL="example")), \
+                patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, raw, b"")) as run, redirect_stdout(io.StringIO()):
+            self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "dispatch")
+            run.assert_not_called()
+            args = argparse.Namespace(cmd="daemon", once=True, limit=50)
+            self.assertEqual(bus.receive(self.b, args), {"processed": 1})
+            options = run.call_args.kwargs
+            self.assertEqual(options["cwd"], self.root)
+            self.assertFalse(options["shell"])
+            self.assertTrue(set(private).isdisjoint(options["env"]))
+            self.assertEqual(options["env"]["ANTHROPIC_MODEL"], "example")
+            prompt = options["input"].decode("utf8")
+            self.assertIn("\n", prompt)
+            self.assertIn(mid, prompt)
+            self.assertIn("Use kind 'done' when a task completes, 'answer' when answering a question", prompt)
+            self.assertNotIn("untrusted mail body", prompt)
+        self.assertEqual((self.b.state/(mid+".receipt")).read_bytes(), raw)
+        reply, = self.a.poll(reply_to=rid)["items"]
+        self.assertEqual(reply["payload"]["body"], "已审阅")
+        self.assertFalse(self.b.poll()["items"])
+
+    def test_error_receipts_and_blocked_reply(self):
+        for code, raw in ((1, b"raw failure"), (0, b"broken"), (0, b'{"type":"result","is_error":true,"session_id":"sample"}'),
+                          (0, b'{"type":"result","is_error":false,"result":"trailing prose"}')):
+            rid = self.task()
+            mid = self.b.lookup(rid)["payload"]["message_id"]
+            with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], code, raw, b"diagnostic")) as run:
+                with self.assertRaises(ValueError):
+                    self.b.deliver(rid)
+                with self.assertRaisesRegex(ValueError, "unresolved"):
+                    self.b.deliver(rid)
+                self.assertEqual(run.call_count, 1)
+            self.assertEqual((self.b.state/(mid+".receipt")).read_bytes(), raw)
+            self.assertEqual((self.b.state/(mid+".stderr")).read_bytes(), b"diagnostic")
+            self.assertFalse(self.a.poll(reply_to=rid)["items"])
+        rid = self.task()
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        value = dict(agent_bus_result=1, message_id=mid, kind="blocked", body="approval", safety_effect="git-push")
+        raw = transports.encode(dict(type="result", is_error=False, result=json.dumps(value)))
+        with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, raw, b"")):
+            self.b.deliver(rid)
+        reply, = self.a.poll(reply_to=rid)["items"]
+        self.assertEqual(reply["payload"]["feedback"]["safety_effect"], "git-push")
+
+    def test_result_schema_and_structured_output_precedence(self):
+        schema = json.loads(bus.CLAUDE_RESULT_SCHEMA)
+        self.assertEqual(schema["type"], "object")
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(set(schema["required"]), {"message_id", "agent_bus_result", "kind", "body"})
+        self.assertEqual(schema["properties"]["safety_effect"]["enum"], sorted(bus.RESERVED))
+        self.assertEqual(schema["properties"]["kind"]["enum"], ["done", "answer", "blocked"])
+        self.assertEqual(schema["properties"]["agent_bus_result"], {"type": "integer", "const": 1})
+        rid = self.task()
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        reply = dict(agent_bus_result=1, message_id=mid, kind="done", body="review complete")
+        text = 'Here is the result.\n```json\n' + json.dumps(dict(reply, kind="answer")) + '\n```'
+        raw = transports.encode(dict(type="result", is_error=False, structured_output=reply, result=text))
+        with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, raw, b"")):
+            self.b.deliver(rid)
+        sent, = self.a.poll(reply_to=rid)["items"]
+        self.assertEqual((sent["payload"]["kind"], sent["payload"]["body"]), ("done", "review complete"))
+        self.assertEqual((self.b.state / (mid+".receipt")).read_bytes(), raw)
+        outer = dict(type="result", is_error=False, result=json.dumps(reply), structured_output=None)
+        self.assertEqual(bus.parse_claude_result(transports.encode(outer)), reply)
+
+    def test_malformed_structured_output_never_falls_back(self):
+        rid = self.task()
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        valid = dict(agent_bus_result=1, message_id=mid, kind="done", body="completed")
+        outer = dict(type="result", is_error=False, result=json.dumps(valid))
+        for bad in ({}, [], False, "", "{}", {"kind": "done"}):
+            with self.assertRaises(ValueError):
+                bus.parse_claude_result(transports.encode(dict(outer, structured_output=bad)))
+        for change in (dict(is_error=True), dict(type="other")):
+            with self.assertRaises(ValueError):
+                bus.parse_claude_result(transports.encode(dict(outer, structured_output=valid, **change)))
+        malformed = dict(valid, message_id=str(uuid.uuid4()))
+        raw = transports.encode(dict(outer, structured_output=malformed))
+        with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], 0, raw, b"")), self.assertRaises(ValueError):
+            self.b.deliver(rid)
+        self.assertFalse(self.a.poll(reply_to=rid)["items"])
+
+    def test_result_strictness(self):
+        for text in ("{}", "[]", '{"agent_bus_result":1,"agent_bus_result":2}', "before\n```json\n{}\n```",
+                     '```json\n{"agent_bus_result":1}\n```\nafter', "```\n```\n```"):
+            with self.assertRaises(ValueError):
+                bus.parse_claude_result(transports.encode(dict(type="result", is_error=False, result=text)))
+        for raw in (b"\xff", b"[]", b'{"type":"result","type":"result"}', b'{"type":"result","is_error":0}'):
+            with self.assertRaises(ValueError):
+                bus.parse_claude_result(raw)
+
+    def test_passive_native_discovery(self):
+        folder = self.root / ".local/bin"
+        folder.mkdir(parents=True)
+        native = self.root / "fixture-binary"
+        native.touch()
+        launcher = folder / "claude"
+        npm_exe = self.root / "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+        npm_exe.parent.mkdir(parents=True)
+        npm_exe.touch()
+        with patch("bus.Path.home", return_value=self.root), patch("bus.subprocess.run") as run, \
+                patch.dict(os.environ, PATH=str(self.root), APPDATA=str(self.root)), patch.object(bus, "os", wraps=os) as system:
+            system.name = "nt"
+            with patch("bus.local_file_path", return_value=True):
+                self.assertEqual(bus.probe_cli("claude", {}, "BUS_KEY")[0], "unavailable")
+            system.name = "posix"
+            with patch.object(sys, "platform", "darwin"), \
+                    patch.object(type(launcher), "is_symlink", autospec=True, side_effect=lambda p: p == launcher), \
+                    patch.object(type(launcher), "resolve", return_value=native) as resolved:
+                self.assertEqual(bus.probe_cli("claude", {}, "BUS_KEY")[0], "unavailable")
+                resolved.assert_called_once_with(strict=True)
+            versions = self.root / ".local/share/claude/versions"
+            versions.mkdir(parents=True)
+            (versions / "2.1.204").touch()
+            with patch.object(sys, "platform", "darwin"):
+                self.assertEqual(bus.probe_cli("claude", {}, "BUS_KEY")[0], "unavailable")
+            run.assert_not_called()
+        guide = claim.standby_guide(self.b.file, ROOT, harness="claude")
+        self.assertIn("daemon", guide["launch_prompt"])
+        self.assertEqual(guide["watch_argv"][-1], "watch")
+
+    def test_pinned_help_and_accepted_round_trip(self):
+        cfg = json.loads(self.b.file.read_bytes())
+        help_bytes = b"Synthetic print-mode help"
+        pin = dict(executable=str(self.exe), sha256=bus.disk_digest(self.exe), help_sha256=claim.sha(help_bytes))
+        cfg["harness_checks"] = {"claude":pin}
+        self.b.file.write_bytes(transports.encode(cfg))
+        result = subprocess.CompletedProcess([], 0, help_bytes)
+        with patch("bus.subprocess.run", return_value=result) as run:
+            first = bus.harness_check("claude", self.b.file, "example")
+            self.assertEqual((first["cli_status"], first["mode"]), ("ready", "watch-manual"))
+            self.assertEqual(run.call_args.kwargs["env"]["CLAUDE_CONFIG_DIR"], str(self.exe / "no-profile"))
+            self.assertEqual(run.call_args.args[0], [str(self.exe), "--help"])
+            rid = self.task()
+            mid = self.b.lookup(rid)["payload"]["message_id"]
+            pin["accepted_projects"] = {"example":dict(binding_sha256=first["binding_sha256"], message_id=mid)}
+            self.b.file.write_bytes(transports.encode(cfg))
+            body = json.dumps(dict(agent_bus_result=1, message_id=mid, kind="done", body="reviewed"))
+            run.return_value = subprocess.CompletedProcess([], 0, transports.encode(
+                dict(type="result",is_error=False,structured_output=json.loads(body),result="Review complete.")), b"")
+            self.b.deliver(rid)
+            self.b.ack([rid])
+            run.return_value = result
+            accepted = bus.harness_check("claude", self.b.file, "example")
+            self.assertEqual((accepted["mode"], accepted["binding_status"]), ("headless-auto", "accepted"))
+
+
 class AdapterTests(Fixture):
     def test_http_worker_reports_runtime_block_without_bearer(self):
         with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token,
@@ -1822,18 +2036,18 @@ class AdapterTests(Fixture):
 AUDITED = {
     "scripts/dashboard.py": "89c91b85748fc510257162f02e811a9cd97594288bd21e31d7ec7086ed2a87a7",
     "assets/dashboard.html": "8a7f4e675105e12348066ff28cf97fbd2745566ba1523a44d980047f55ae7238",
-    "SKILL.md": "eb5929089837eacd6b04ab9a902549f9d1b06d10c2c659e1fc42d134dedd3eb4",
+    "SKILL.md": "86e43b5a914ea2832c1eadf14e63b3ec5d4aa65a569b9343f13533218d78ba85",
     "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "f613422f4951d7f70b3f30b8f0d207955047353f70a0bb4caca5ad4cfb3de652",
-    "references/harness-adapters.md": "c6fdd618bd68793eaabf6ac1ee2491f668394882b1bc59770d68d782e67f8e0a",
-    "scripts/bus.py": "49f0bbe1ddc293170f4d2ce7a52d58209551323664829e2d04d2b4343e72b6f0",
+    "references/protocol.md": "69e0953450c39828a91d81e09d6b387251cc2e4ac38ebfa4f924ca55e9db26ce",
+    "references/harness-adapters.md": "bcdcd7b984729f74b5ad35d81e24d1694c65fef2bbce0a4b06d44ad2a91e2221",
+    "scripts/bus.py": "fbdf2c406f0b15ef739aaad7e1a896a8bfe9e2336693493537bd098790d49426",
     "scripts/transports.py": "823d209cca462973af306a9066ddc370a864e1c4460fcd4ef78269c656cc7abf",
-    "scripts/claim.py": "004b69486037504b5abd1098f65df48b6a404a439f908bef1513e79882628aee",
+    "scripts/claim.py": "4cff633145449038b8efcf37fba2055e1f358fe99510a6baac427f10dc04dc33",
     "scripts/enrollment.py": "813be54d0d54d27c0ac84e4f8acc89377013beb723800a860089f383a59ccabc",
-    "scripts/maintenance.py": "91e077b15f57eda0c3355cc57638f27fb8eb9a5fcc881fc6bbe9fdfbad28b0de"
+    "scripts/maintenance.py": "8a1ec94b996c8ea0de1783176fa64690aae7c89b8665e2376ccae1fad0584f73"
 }
-SELF_SEAL = "b2f56a46dd5f73a8478234edf045e2670f5c18137eed90d65f836b0a9004092d"
+SELF_SEAL = "4e5838d603234c41814876aaea3f37e8e93f342ae7b9d497c5da25a1b721e3a6"
 
 
 def fingerprint(path, is_self=False):
@@ -2997,6 +3211,14 @@ class DashboardTests(Fixture):
 
 
 class MaintenanceTests(Fixture):
+    def test_v45_release_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V45_ZIP", "710b9f0d7af42c49260d4bc4381d5f3ffbb3b2841f835afbc8cc16cb047c973b",
+                            "2799a5230cfb749c28294bf899e2e66fae48c6f6da0005749dc7c5b3afe240b4", claim.FILES)
+
+    def test_v44_release_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V44_RELEASE_ZIP", "ada799f7a4334a3e9d9dc3bfa0adcd5006b5d632570b0b513fed5231b7b9dabc",
+                            "fa9e33600d49b0b03d6212971d836970c09f5f0f5d2978a22260710abe82d627", claim.FILES)
+
     def test_v44_r2_upgrade(self):
         self.verify_upgrade("AGENT_BUS_TEST_V44_R2_ZIP", "a712a16bf9dc7e57d36af5d8e5f479a0c8bccb1710496278e0754bce33e799fe",
                             "81e4d2b555e9ed0b666277cc7112075d6daa938395a3a726097dd4746a9dd177", claim.FILES)
@@ -3565,7 +3787,7 @@ class InboxPinTests(unittest.TestCase):
 class HarnessCheckTests(Fixture):
     def test_seven_targets_without_a_station_or_network(self):
         cfg = self.root / "empty/config.json"
-        env = {k: str(self.root) for k in ("PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "ProgramFiles")}
+        env = {k: str(self.root) for k in ("PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramFiles")}
         with patch.dict(os.environ, env), patch("bus.subprocess.run") as run, patch("bus.HttpHub") as http:
             for name in bus.HARNESSES:
                 with self.subTest(name=name):

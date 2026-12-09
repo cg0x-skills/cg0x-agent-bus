@@ -67,6 +67,14 @@ python -I -B -X utf8 scripts/bus.py --config CONFIG dashboard --snapshot NEW.htm
 
 Antigravity 的监听异常时，先用 `inbox heal --harness antigravity` 预览。核对列出的独立会话及拟归档目标，确认后再加 `--apply`。切换前让原消费者正常退出，置顶和重新开始守信分别核对宿主回执。[监听与恢复](references/protocol.md)
 
+## 用 Claude Code 接单
+
+在接收端已信任的项目中，将 `adapter.type` 设为 `claude`，并为 `executable` 指定已核验的原生文件绝对路径。Windows 选用 PE 格式的 `claude.exe`；macOS 用 `realpath` 找到实际的 Mach-O 文件再绑定。脚本、符号链接和联接点不能作为绑定入口。
+
+适配器在登记工作区中通过 UTF-8 标准输入派单，使用 `--json-schema` 请求回执。有效的 `structured_output` 优先；只有该字段缺失或为 null 时才解析正文。任务完成报 `done`，回答问题报 `answer`，涉及受保护操作先报 `blocked`。
+
+权限模式默认 `dontAsk`，也可按宿主能力选择 `plan`、`acceptEdits` 或 `auto`。由本机操作员配置工具授权，显式 `settings` 文件须位于站点配置目录内。用 `harness-check --harness claude --project ALIAS` 检查原生帮助与项目验收状态。[Claude Code 配置与验收](references/harness-adapters.md#claude-code)
+
 ## 宿主怎么选
 
 在克隆目录运行 `python -I -B -X utf8 scripts/bus.py harness-check --harness workbuddy`。可将最后一个参数换成下表的名称。没有通过项目级验收时，可用独立 Inbox 收信，由操作员转交项目。
