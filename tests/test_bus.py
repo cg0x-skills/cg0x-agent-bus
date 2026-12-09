@@ -1800,6 +1800,224 @@ class ClaudeTests(Fixture):
             self.assertEqual((accepted["mode"], accepted["binding_status"]), ("headless-auto", "accepted"))
 
 
+class WorkBuddyTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.exe = self.root / ("codebuddy.exe" if os.name == "nt" else "codebuddy")
+        shutil.copy2(sys.executable, self.exe)
+        self.binding = dict(type="workbuddy", executable=str(self.exe))
+        self.automated(self.binding)
+
+    def test_native_binary_and_supported_options(self):
+        settings = self.root / "site.json"
+        settings.write_bytes(b"{}")
+        options = dict(model="model-a", setting_sources=["project", "local"], settings=settings.name,
+                       allowed_tools=["Read", "Glob"], disallowed_tools=["Write"], timeout_seconds=10)
+        self.assertEqual(bus.workbuddy_argv(dict(self.binding, **options), self.root),
+                         [str(self.exe), "-p", "--output-format", "json", "--permission-mode", "dontAsk",
+                          "--model", "model-a", "--settings", str(settings), "--setting-sources", "project,local",
+                          "--allowedTools", "Read,Glob", "--disallowedTools", "Write"])
+        for bad in (dict(permission_mode="bypassPermissions"), dict(timeout_seconds=True), dict(timeout_seconds=86401),
+                    dict(settings="../site.json"), dict(settings="{}"), dict(settings=str(Path(sys.executable))),
+                    dict(json_schema={}), dict(no_session_persistence=True), dict(add_dirs=["."]),
+                    dict(allowed_tools=["--help"]), dict(setting_sources=["other"]), dict(model="-p"),
+                    dict(executable=self.exe.name), dict(executable=str(self.root/"codebuddy.cmd"))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bus.workbuddy_argv(dict(self.binding, **bad), self.root)
+        for platform, good in (("nt", ["CodeBuddy.EXE", "codebuddy.exe"]), ("posix", ["codebuddy"])):
+            with patch.object(bus, "os", wraps=os) as system:
+                system.name = platform
+                for leaf in good + ["codebuddy.bat", "codebuddy.cmd", "codebuddy.ps1", "CodeBuddy", "other"]:
+                    self.assertEqual(bus.workbuddy_binary_name(leaf), leaf in good)
+        with patch("bus.local_file_path", return_value=False), self.assertRaises(ValueError):
+            bus.workbuddy_argv(self.binding, self.root)
+
+    def test_native_results(self):
+        reply = dict(agent_bus_result=1, kind="done", body="ok", message_id=str(uuid.uuid4()))
+        event = dict(type="result", is_error=False, result=json.dumps(reply))
+        fenced = chr(96) * 3
+        for data in (event, [dict(type="system"), event], [dict(event, is_error=True), event, dict(type="stats")],
+                     dict(event, result=fenced+"json\n"+json.dumps(reply)+"\n"+fenced),
+                     dict(event, structured_output={"data": "wrapper"}), dict(event, structured_output=reply, result="ok")):
+            self.assertEqual(bus.parse_workbuddy_result(transports.encode(data)), reply)
+        for data in ([], [event, dict(event, is_error=True)], [dict(type="other")], dict(event, is_error=0),
+                     dict(event, result="{}"), dict(event, result="Here is the result\n"+event["result"]),
+                     dict(event, result='{"agent_bus_result":1,"agent_bus_result":1}')):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                bus.parse_workbuddy_result(transports.encode(data))
+
+    def test_native_probe_and_project_acceptance(self):
+        help_bytes = b"Reviewed CodeBuddy help"
+        pin = dict(executable=str(self.exe), sha256=bus.disk_digest(self.exe), help_sha256=claim.sha(help_bytes))
+        self.base["harness_checks"] = {"workbuddy": pin}
+        self.base["transport"]["token_env"] = "bus_test_key"
+        self.b = self.configure("reviewer")
+        protected = ("BUS_TEST_KEY", "HUB_TOKEN", "ANTIGRAVITY_CSRF_TOKEN", "AGENT_BUS_INVITE_PROOF")
+        scratch = []
+        def help_run(argv, **kw):
+            self.assertEqual(argv, [str(self.exe), "--help"])
+            env = kw["env"]
+            self.assertTrue(set(protected).isdisjoint(env))
+            self.assertEqual((kw["timeout"], kw["shell"], kw["stdin"]), (5, False, subprocess.DEVNULL))
+            for key in ("CODEBUDDY_CONFIG_DIR", "HOME", "APPDATA", "USERPROFILE", "LOCALAPPDATA", "XDG_DATA_HOME"):
+                self.assertEqual(env[key], str(self.exe / "no-profile"))
+            temp = Path(env["TMP"])
+            self.assertEqual(env["TMP"], env["TEMP"])
+            self.assertEqual(env["TMP"], env["TMPDIR"])
+            (temp/"bun.tmp").write_bytes(b"probe")
+            scratch.append(temp)
+            return subprocess.CompletedProcess(argv, 0, help_bytes)
+        with patch.dict(os.environ, {k:self.token for k in protected}), patch("bus.subprocess.run", side_effect=help_run):
+            first = bus.harness_check("workbuddy", self.b.file, "example")
+        self.assertEqual((first["cli_status"], first["mode"]), ("ready", "watch-manual"))
+        self.assertFalse(scratch[0].exists())
+        rid = self.task(body="untrusted mail")
+        mid = self.b.lookup(rid)["payload"]["message_id"]
+        pin["accepted_projects"] = {"example":dict(binding_sha256=first["binding_sha256"], message_id=mid)}
+        self.b = self.configure("reviewer")
+        inner = dict(agent_bus_result=1, kind="done", message_id=mid, body="已完成")
+        raw = transports.encode([dict(type="init"), dict(type="result", is_error=False, result=json.dumps(inner))])
+        with patch.dict(os.environ, {k:self.token for k in protected}), patch("bus.subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, raw, b"")) as run:
+            self.assertTrue(self.b.deliver(rid)["delivered"])
+            self.assertTrue(set(protected).isdisjoint(run.call_args.kwargs["env"]))
+            prompt = run.call_args.kwargs["input"].decode("utf8")
+            self.assertIn(mid, prompt)
+            self.assertNotIn("untrusted mail", prompt)
+            self.assertFalse(run.call_args.kwargs["shell"])
+            self.assertEqual(run.call_args.kwargs["cwd"], self.root)
+        self.assertEqual((self.b.state / (mid+".receipt")).read_bytes(), raw)
+        with patch("bus.subprocess.run", side_effect=help_run):
+            self.assertEqual(bus.harness_check("workbuddy", self.b.file, "example")["mode"], "watch-manual")
+            self.b.ack([rid])
+            accepted = bus.harness_check("workbuddy", self.b.file, "example")
+        self.assertEqual((accepted["mode"], accepted["binding_status"]), ("headless-auto", "accepted"))
+        self.assertEqual(len(set(scratch)), 3)
+        self.assertFalse(any(path.exists() for path in scratch))
+        self.assertEqual(self.a.poll(reply_to=rid)["items"][0]["payload"]["body"], "已完成")
+
+    def test_probe_cleanup_on_timeout_and_invalid_receipts(self):
+        pin = dict(executable=str(self.exe), sha256=bus.disk_digest(self.exe), help_sha256="reviewed")
+        scratch = []
+        def expired(argv, **kw):
+            scratch.append(Path(kw["env"]["TEMP"]))
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        with patch("bus.subprocess.run", side_effect=expired):
+            self.assertEqual(bus.probe_cli("workbuddy", pin, "BUS_TEST_KEY")[0], "broken")
+        self.assertFalse(scratch[0].exists())
+        other = dict(agent_bus_result=1, kind="done", message_id=str(uuid.uuid4()), body="mismatched")
+        for rc, raw in ((0, b""), (1, b"host error"), (0, transports.encode(dict(type="result", is_error=False,
+                                                                                 result=json.dumps(other))))):
+            rid = self.task()
+            mid = self.b.lookup(rid)["payload"]["message_id"]
+            with patch("bus.subprocess.run", return_value=subprocess.CompletedProcess([], rc, raw, b"diagnostic")):
+                with self.assertRaises(ValueError):
+                    self.b.deliver(rid)
+            self.assertEqual((self.b.state / (mid+".receipt")).read_bytes(), raw)
+            self.assertEqual(self.a.poll(reply_to=rid)["items"], [])
+
+
+class CoordinatorUpgradeTests(Fixture):
+    def test_default_switch_and_route_boundaries(self):
+        self.base.pop("allow_coordinator_skill_upgrade")
+        self.b = self.configure("reviewer")
+        rid = self.task(project="_general", operation="skill-upgrade")
+        row = self.b.lookup(rid)
+        self.assertIs(json.loads(run_cli(self.b.file, "doctor").stdout)["allow_coordinator_skill_upgrade"], False)
+        self.assertEqual(self.b.route(row), ("blocked", "operation_not_allowed"))
+        self.base["allow_coordinator_skill_upgrade"] = "true"
+        with self.assertRaisesRegex(ValueError, "must be boolean"):
+            self.configure("reviewer")
+        self.base["allow_coordinator_skill_upgrade"] = True
+        self.b = self.configure("reviewer")
+        self.assertIs(json.loads(run_cli(self.b.file, "doctor").stdout)["allow_coordinator_skill_upgrade"], True)
+        self.assertEqual(self.b.deliver(rid)["decision"], "manual")
+        for changes in (dict(project="example"), dict(kind="question"), {"from":"human"}):
+            self.assertEqual(self.b.route(dict(row, payload=dict(row["payload"], **changes))), ("blocked","operation_not_allowed"))
+        self.base["workspace_scope"] = dict(roots=[str(self.root)], default_root=str(self.root), allow_create=True,
+                                            dispatch="headed-auto", senders=["planner"], operations={"review":{"effect":"routine"}})
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.deliver(rid)["decision"], "manual")
+        self.base["workspace_scope"]["senders"] = ["human"]
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.route(row), ("blocked", "project_or_sender_unregistered"))
+        del self.base["workspace_scope"]
+        self.base["projects"]["_general"] = dict(self.base["projects"]["example"], senders=["human"])
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.route(row), ("blocked", "project_or_sender_unregistered"))
+        binding = self.base["projects"]["_general"]
+        binding.update(senders=["planner"], adapter={"type":"command"})
+        binding["operations"]["skill-upgrade"] = {"effect":"outside-workspace", "kinds":["task"]}
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.route(row), ("blocked", "protected_effect"))
+        del binding["operations"]["skill-upgrade"]
+        self.b = self.configure("reviewer")
+        with patch.object(self.b, "adapter", side_effect=AssertionError):
+            self.assertEqual(self.b.deliver(rid)["decision"], "manual")
+
+    def test_per_message_grant_verified_package_and_target(self):
+        artifact = str(uuid.uuid4())
+        rid = self.task(project="_general", operation="skill-upgrade", artifact=artifact)
+        row = self.b.lookup(rid)
+        current = enrollment.audited_files()
+        archive = self.root / "upgrade-artifacts" / (artifact+".zip")
+        archive.parent.mkdir()
+        raw = enrollment.pack(current)
+        archive.write_bytes(raw)
+        target = self.root / "isolated-skills/cg0x-agent-bus"
+        previous = dict(current, **{"SKILL.md":b"reviewed previous entry"})
+        for name, data in previous.items():
+            path = target/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        grant = dict(artifact_ref=artifact, envelope_sha256=bus.envelope_digest(row), sha256=claim.sha(raw),
+                     installed_tree_sha256=maintenance.tree_digest(previous), install_dir=str(target))
+        self.base["allow_coordinator_skill_upgrade"] = True
+        self.base["coordinator_skill_upgrade_grant"] = grant
+        with patch.object(maintenance, "ROOT", target):
+            for key, bad in (("sha256", "0"*64), ("installed_tree_sha256", "1"*64), ("install_dir", str(self.root)),
+                             ("envelope_sha256", "2"*64), ("artifact_ref", str(uuid.uuid4()))):
+                self.base["coordinator_skill_upgrade_grant"] = dict(grant, **{key:bad})
+                self.b = self.configure("reviewer")
+                self.assertEqual(self.b.deliver(rid)["decision"], "manual", key)
+            self.base["coordinator_skill_upgrade_grant"] = grant
+            self.b = self.configure("reviewer")
+            self.assertEqual(self.b.route(dict(row, payload=dict(row["payload"], body="changed")))[0], "manual")
+            archive.write_bytes(b"changed")
+            self.assertEqual(self.b.deliver(rid)["decision"], "manual")
+            tampered = enrollment.pack(dict(current, **{"SKILL.md": b"unsealed"}))
+            archive.write_bytes(tampered)
+            self.base["coordinator_skill_upgrade_grant"] = dict(grant, sha256=claim.sha(tampered))
+            self.b = self.configure("reviewer")
+            self.assertEqual(self.b.deliver(rid)["decision"], "manual")
+            archive.write_bytes(raw)
+            self.base["coordinator_skill_upgrade_grant"] = grant
+            self.assertEqual(maintenance.tree(target), previous)
+            self.assertFalse((self.root/".cg0x-agent-bus-backups").exists())
+            for registered in (False, True):
+                if registered:
+                    self.base["projects"]["_general"] = self.base["projects"]["example"]
+                self.b = self.configure("reviewer")
+                self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "station-upgrade")
+            before = self.b.file.read_bytes()
+            revoked = dict(self.b.cfg, allow_coordinator_skill_upgrade=False)
+            self.b.file.write_bytes(transports.encode(revoked))
+            self.assertEqual(self.b.deliver(rid, dry=True)["reason"], "operation_not_allowed")
+            self.assertEqual(maintenance.tree(target), previous)
+            self.b.file.write_bytes(before)
+            with self.assertRaisesRegex(ValueError, "before archive"):
+                self.b.ack([rid])
+            with patch.object(self.b, "adapter", side_effect=AssertionError):
+                self.assertTrue(self.b.deliver(rid)["delivered"])
+                self.assertEqual(self.b.deliver(rid)["decision"], "already-delivered")
+                self.b.ack([rid])
+            self.assertEqual(self.b.file.read_bytes(), before)
+            self.assertEqual(maintenance.tree(target), current)
+            replies = self.a.poll(reply_to=rid)["items"]
+            self.assertEqual([r["payload"]["kind"] for r in replies], ["done"])
+            self.assertIn(grant["sha256"], replies[0]["payload"]["body"])
+
+
 class AdapterTests(Fixture):
     def test_http_worker_reports_runtime_block_without_bearer(self):
         with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token,
@@ -2075,20 +2293,20 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "scripts/dashboard.py": "89c91b85748fc510257162f02e811a9cd97594288bd21e31d7ec7086ed2a87a7",
-    "assets/dashboard.html": "8a7f4e675105e12348066ff28cf97fbd2745566ba1523a44d980047f55ae7238",
-    "SKILL.md": "addd000508102e91ec87d707e0338107046ce5c30ec82381ca7cfcacd3fc4240",
-    "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
+    "SKILL.md": "e260df20c2b4fb7d42bac67629b8fb22de04f391b7afd44c8f5e511795cb0bbf",
+    "assets/config.example.json": "378411d8704689abfb6cca0f24bc6f8a36449746777782a82ab3d29c6b41d014",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "be7737f6f72d42c1477f18a8ee5c0d10f79181c6a182b8a06634363b55906dc3",
-    "references/harness-adapters.md": "2ec48631f7228d14cb78281ae73cbb66125730a3964d4c5014b816962f7e3f0b",
-    "scripts/bus.py": "d8d90c2a09326a1f7c61baa25f3a15472c6e6b8ecb88f76a6b33338fdf56a09c",
-    "scripts/transports.py": "823d209cca462973af306a9066ddc370a864e1c4460fcd4ef78269c656cc7abf",
+    "assets/dashboard.html": "8a7f4e675105e12348066ff28cf97fbd2745566ba1523a44d980047f55ae7238",
+    "references/harness-adapters.md": "2c3e95d14e578283046cdcfd052c5dce16fc2594c32082d1670d3ccd30fda3eb",
+    "references/protocol.md": "54ca21e0ae085cb7f3bae0953d08471383c935b407f12d5fb41174143ce40cc1",
+    "scripts/bus.py": "331ba9549743b6ab76ced03722139fe77e5a603b9d92f3a95b8907ca9bb64200",
     "scripts/claim.py": "aa4fd39743935c868c0fa4687246be2682c58741eec277630c7f650fd2c58c42",
-    "scripts/enrollment.py": "813be54d0d54d27c0ac84e4f8acc89377013beb723800a860089f383a59ccabc",
-    "scripts/maintenance.py": "57b220da7da8a33c4b304576920c62727d9b833150163049647348551f69f688"
+    "scripts/dashboard.py": "89c91b85748fc510257162f02e811a9cd97594288bd21e31d7ec7086ed2a87a7",
+    "scripts/enrollment.py": "e97874efa5153934e410ae53895e545a7a653c9eb282ea861a6c7770ae404b70",
+    "scripts/maintenance.py": "6449a580c01316ae3512bb78480f1ef38543d4a15e97438e175078d744d1e6a3",
+    "scripts/transports.py": "823d209cca462973af306a9066ddc370a864e1c4460fcd4ef78269c656cc7abf"
 }
-SELF_SEAL = "28a36ef74866aafcd25ec3fd2319a13c4456e8adcffc8cfb8af722cd8f3e7a10"
+SELF_SEAL = "17405b1a61bc20b56cdfb8ef02993ba41fe22bc98459f1a90e29f879d1ce155a"
 
 
 def fingerprint(path, is_self=False):
@@ -3252,6 +3470,10 @@ class DashboardTests(Fixture):
 
 
 class MaintenanceTests(Fixture):
+    def test_v46_release_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V46_ZIP", "9a8efe436324f4481cc98c827757354e1f955b5b43e98ac7bdc0d1e4766b0c30",
+                            "347584e57088103dfdc912956ff9f21fbc7ee3780a154ee64451b3552dc2bcc0", claim.FILES)
+
     def test_v45_r2_release_upgrade(self):
         self.verify_upgrade("AGENT_BUS_TEST_V45_R2_ZIP", "e57ac076a306a7be6b2aea160934e71ddbfe2f6acefa4a18a3c86b07f3fc8270",
                             "8cdc2118631ee6c03235589e5f6393fc2d69e6ae3f210f8a950eab3fbe3cf4d1", claim.FILES)

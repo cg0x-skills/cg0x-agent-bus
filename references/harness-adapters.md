@@ -102,7 +102,11 @@ For remote preparation use `setup --scenario remote --agent-id MASTER --dry-run`
 
 - **当前能力。** 用 `--harness workbuddy`；已查 Windows Desktop 5.9.3.0 的 `~/.workbuddy/skills` 可作为安装父目录。2026-12-09 Windows Desktop 5.x 的会话工具仅支持改名，缺少程序化建聊、置顶和跨聊天转交。终端单次默认 120 秒、最多 600 秒，后台退出无法可靠唤醒已结束的聊天。桌面适合发信或手动 poll，人工承接时按下文归档。桌面内置 CodeBuddy 包 2.165.0 的入口依赖缺失，启动帮助失败。
 - **官方 CLI。** 腾讯独立发行 CodeBuddy Code；`-p` / `--print` 为非交互模式。[腾讯安装与登录](https://cloud.tencent.com/document/product/1831/137000) · [无头用法](https://www.workbuddy.ai/docs/cli/headless)
-- **升级。** 先展示官方命令、来源、对 PATH 和本机账号的影响，取得人类明确确认。Windows 可选官方 PowerShell 安装器，macOS/Linux 可选官方 shell 安装器；各平台也可用 `npm install -g @tencent-ai/codebuddy-code`。原生 CLI 要单独登录。未登录时实测 `codebuddy -p` 退出码为 0，stdout 为空，stderr 提示登录。操作者完成登录，核对 `codebuddy --version` 和 `codebuddy --help`。保留权限审批；需要越过权限提示才能运行的操作继续人工转交。接入 daemon 需本机已验收的固定 command 桥接器及 Bus 结构化回执。
+- **升级。** 先展示官方命令、来源、对 PATH 和本机账号的影响，取得人类明确确认。Windows 可选官方 PowerShell 安装器，macOS/Linux 可选官方 shell 安装器；各平台也可用 `npm install -g @tencent-ai/codebuddy-code`。原生 CLI 要单独登录。未登录时实测 `codebuddy -p` 退出码为 0，stdout 为空，stderr 提示登录。操作者完成登录，核对 `codebuddy --version` 和 `codebuddy --help`。保留权限审批；需要越过权限提示才能运行的操作继续人工转交。接入 daemon 时可在受信项目登记原生适配器，完成任务、回执与归档验收。原有固定 command 桥接器继续可用。
+
+项目适配器设为 `type: "workbuddy"`。`executable` 绑定已审阅的本机绝对路径，Windows 选原生 `codebuddy.exe`，macOS/Linux 选实际的 `codebuddy` 二进制文件。2.190.0 接口使用 `-p --output-format json --permission-mode MODE`，提示词通过 UTF-8 stdin 传递。默认 `dontAsk`，还可选 `plan`、`acceptEdits`、`auto`。选配 `model`、站点配置目录内的 `settings`、`setting_sources`（user、project、local）、`allowed_tools`、`disallowed_tools` 和 `timeout_seconds`（默认 300 秒，最大 86400 秒）。在项目授权范围内登记工具。CodeBuddy 使用原生 JSON 输出，`--json-schema` 专用于 Claude 绑定。
+
+CodeBuddy 帮助探针为 Bun 创建单次可写的临时目录，供 TEMP、TMP 和 TMPDIR 使用，退出即清理。用户配置和登录目录保持隔离。实际任务保存完整 stdout，随后核对退出码、末个 result 事件的成功标记与内部工单回执，兼容单个 result 对象。用 `harness-check --harness workbuddy --project ALIAS` 核对该绑定的完整往返。
 
 ### DeepSeek Harness
 
@@ -128,7 +132,7 @@ For remote preparation use `setup --scenario remote --agent-id MASTER --dry-run`
 
 `cli_status` 表示公开入口的检查结果。仅由 PATH 发现的同名文件、GUI 或脚本封装显示 unavailable，体检不会执行它们。missing 表示已查入口缺失；broken 表示已知模块损坏、帮助超时或结果不符。ready 仅证明 CLI 证据匹配。ZCode 的 official_cli=false 表示此次没有证实独立无头接口。generic 使用操作者自己的桥接器。Antigravity 的 agy CLI 与宿主提供的 ConversationService 分别核对。[Google 官方 CLI](https://antigravity.google/docs/cli/headless/)
 
-对于另行安装的独立原生 CLI，操作者先核实发行者及其帮助确实提供所需无头接口，并确认该构建的 `--help` 可以离线、无写入运行。在本机 Bus 配置的 `harness_checks[NAME]` 登记 `executable`（本机绝对路径）、`sha256`（已审阅程序）、`help_sha256`（同一原生程序 --help 原始 stdout 的 SHA-256）。脚本封装、依赖真实用户配置或需要写入才能显示帮助的版本可继续人工收信。内置 DSH 版本证据无需这三个字段。体检只调用固定帮助参数、三秒超时并隔离环境，不采用操作者传入的命令串。程序或帮助变更后重新核验。
+对于另行安装的独立原生 CLI，操作者先核实发行者及其帮助确实提供所需无头接口，并确认该构建的 `--help` 可以在隔离用户配置的环境离线运行。在本机 Bus 配置的 `harness_checks[NAME]` 登记 `executable`（本机绝对路径）、`sha256`（已审阅程序）、`help_sha256`（同一原生程序 --help 原始 stdout 的 SHA-256）。脚本封装、依赖真实用户配置或需要写入持久目录才能显示帮助的版本可继续人工收信。内置 DSH 版本证据无需这三个字段。体检只调用固定帮助参数、隔离环境，CodeBuddy 最长五秒，其他宿主最长三秒，不采用操作者传入的命令串。程序或帮助变更后重新核验。
 
 选择项目后，符合条件的绑定会返回 `binding_sha256`。只有在另行获准的例行测试已实际派发、返回结构化 done 并成功归档后，操作员才在 `harness_checks[NAME].accepted_projects[ALIAS]` 记录该摘要与该任务的 `message_id`。再跑同一体检，Bus 校验当前配置、原生桥接文件、项目权限及本机账本的关联回执。个人配置或程序变更需重验。此结果证明该绑定曾完成全链路；本次体检不测试在线模型、账号有效期或桌面唤醒。项目外的默认结论始终是守信半自动模式。
 

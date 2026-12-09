@@ -146,3 +146,19 @@ watch 和 daemon 对 HTTP Hub 的只读 GET 使用进程内退避：1、2、4、
 每个活动站点使用独立 state_dir。watcher.json 原子记录 pid、mode、started_at、heartbeat_at（Unix 秒）、state、interval、failures 与可用的宿主 conversation_id。空闲或重连期间每 12 秒续写；正常退出按 PID 及启动时间清理自己的记录。突然断电或强制结束可留下旧记录。看板只读检查 PID 和心跳，默认 90 秒为过期阈值；node.watcher 的 alive 与 state 对应守信中、重连中或守信已停。会话 ID 仅供本机恢复。SSH 模板使用 ServerAliveInterval=10、ServerAliveCountMax=3，约 30 秒检出死链；重新拉起由既有托管器负责。Antigravity 后台 watch 开启退出通知，省略 NotificationTimeoutSeconds 和定时巡检。
 
 `inbox heal --harness antigravity [--stale-seconds 90] [--no-archive-stale] [--force] [--apply]` 默认只读预览。健康监听返回 healthy_noop。使用宿主授权的回环 ConversationService 枚举未归档候选，已绑定 ID 支持改名。只有标题线索时，核对归属后用 --conversation-id ID 选定旧 Inbox，或选择保留。--apply 默认归档已确认的旧 Inbox、创建新会话并请求置顶和后台守信；pin/watch 的实际状态仍依宿主回执。--force 可在健康时换新或在核对上次不确定回执后再建，已有监听须先退出才能开始第二个消费者。命令不会结束旧进程。其他宿主给出手动指引。预览、看板、宿主列表均不写心跳或修改会话。
+
+## Coordinator upgrade approval
+
+The worker defaults `allow_coordinator_skill_upgrade` to false. Set it to true only to receive `_general` / `task` / `skill-upgrade` requests from the configured coordinator. Existing sender restrictions and protected operations still apply. A shared Hub token authenticates the group. Each executable upgrade requires an operator attestation of the coordinator's authorization for this particular message and artifact over a separate authenticated channel.
+
+1. In the project chat, inspect the local inbox record. Use `dispatch ID --dry-run` to obtain its `envelope_sha256`. Verify the coordinator's identity, intended worker, message and thread IDs, body, parent and Relay artifact UUID through the independent channel. Obtain the approved ZIP SHA-256 there. An envelope digest identifies bytes. The local operator establishes who authorized them.
+2. Pull the specified artifact from the paired private Relay into `upgrade-artifacts/ARTIFACT_UUID.zip` beside the configuration. Compare the bytes with the independent SHA-256. Review the 13 files, previous installation and intended target. Keep the configuration and staging area writable only by the trusted operator, outside executor write scopes.
+3. Record the top-level `coordinator_skill_upgrade_grant` object in the trusted local configuration after review. Its five string fields are `envelope_sha256`, `artifact_ref` (canonical UUID), `sha256` (approved ZIP), `installed_tree_sha256` (approved starting tree) and `install_dir` (absolute path of this station's active cg0x-agent-bus). To compute the starting digest in the audited installed skill directory, run:
+
+   ~~~text
+   python -I -B -X utf8 -c "import sys; from pathlib import Path; sys.path.insert(0,str(Path('scripts').resolve())); import maintenance as m; print(m.tree_digest(m.tree(m.ROOT)))"
+   ~~~
+
+4. Reopen the configuration with a fresh CLI invocation. Check `dispatch ID --dry-run` for `station-upgrade`, then use `dispatch ID`. If the daemon parked the request, release that ID with `held retry ID` before resuming the chosen delivery method. The installed updater checks the staged ZIP and its internal manifest, validates the current installation and switches only its own skill tree using the usual journal and rollback backup. It verifies the installed bytes and returns a linked result. The package contains data throughout this transaction. Operator-run `doctor` and the relevant project `harness-check` verify station health afterwards. Listener changes require separate local authorization.
+
+A missing or mismatched grant or artifact routes to manual project confirmation. A closed switch, different project, wrong task kind or other sender blocks the upgrade. The operator can revoke the grant in the local configuration. A new request, package or target needs its own review. The envelope cannot supply install paths, authorize a fetch or select executable commands.

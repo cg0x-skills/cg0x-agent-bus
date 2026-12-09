@@ -3,6 +3,7 @@
   "role": "worker",
   "coordinator_id": "planner",
   "allow_worker_to_worker_task": false,
+  "allow_coordinator_skill_upgrade": false,
   "enrollment": {"auto_approve": false},
   "_harness_guide": "references/harness-adapters.md#workbuddy-deepseek-harness-zcode-and-kimi",
   "roster": {

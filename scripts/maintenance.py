@@ -29,6 +29,7 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "9a8efe436324f4481cc98c827757354e1f955b5b43e98ac7bdc0d1e4766b0c30",
     "e57ac076a306a7be6b2aea160934e71ddbfe2f6acefa4a18a3c86b07f3fc8270",
     "710b9f0d7af42c49260d4bc4381d5f3ffbb3b2841f835afbc8cc16cb047c973b",
     "ada799f7a4334a3e9d9dc3bfa0adcd5006b5d632570b0b513fed5231b7b9dabc",
@@ -252,6 +253,11 @@ def workspace_suggest():
 
 
 def operation_instruction(name):
+    if name == "skill-upgrade":
+        return ("Request project operator confirmation. Independently authenticate the coordinator and the exact "
+                "envelope, artifact reference and audited ZIP digest. Only the locally approved running skill "
+                "installation and its normal upgrade backup are in scope. Preserve station configuration, "
+                "credentials and listeners. Other protected effects require separate authorization.")
     if name == "implement":
         return ("Implement approved routine code changes, refactoring, migration scripts, isolated tests, "
                 "documentation and paired private Agent Relay delivery within the authorized workspace. "
@@ -460,17 +466,36 @@ def tree(path):
     return data
 
 
-def skill_upgrade(a):
+def station_upgrade(config_dir, grant, apply):
+    target = safe_local(ROOT)
+    need(target.name == "cg0x-agent-bus" and grant["install_dir"] == str(target),
+         "Confirm this station's active skill installation")
+    artifact = str(uuid.UUID(grant["artifact_ref"]))
+    need(artifact == grant["artifact_ref"], "Expected canonical Relay artifact ID")
+    archive = config_dir / "upgrade-artifacts" / (artifact + ".zip")
+    args = argparse.Namespace(package_file=archive, expected_sha256=grant["sha256"], install_root=target.parent,
+                              apply=apply, previous_package_file=None, previous_sha256=None)
+    return skill_upgrade(args, approved_base=grant["installed_tree_sha256"])
+
+
+def skill_upgrade(a, *, approved_base=None):
     package = plain(a.package_file)
     raw = claim.read_package(package)
     need(sha(raw) == a.expected_sha256, "ZIP differs from external SHA-256")
     data = claim.archive_files(raw)
-    need(tree_digest(data) == tree_digest(enrollment.audited_files()), "Run this upgrade using the independently verified candidate release")
+    if approved_base is None:
+        need(tree_digest(data) == tree_digest(enrollment.audited_files()), "Run this upgrade using the independently verified candidate release")
+    else:
+        enrollment.verify_manifest(data)
     target = safe_local(a.install_root / "cg0x-agent-bus")
     need(package != target and target not in package.parents, "Keep the candidate ZIP outside the target")
 
     def inspect(at):
         old = tree(at)
+        if approved_base is not None:
+            need(old == data or set(old) == set(claim.FILES) and tree_digest(old) == approved_base,
+                 "Installation differs from the approved base")
+            return old
         valid = (not at.exists() or old == data or
                  set(old) == BASE_FILES and tree_digest(old) == BASE_TREE or
                  set(old) in (LEGACY_11_FILES, set(claim.FILES)) and tree_digest(old) in PREVIOUS_TREES)

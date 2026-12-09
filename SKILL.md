@@ -61,7 +61,7 @@ project add --alias web --workspace LOCAL_WEB_DIR --sender planner --operation r
 
 Sender 派单前按意图审视六类高风险动作：先拆出获准的本地 implement，再单独确认高风险步骤。跨机影响面不清时先派 review；已获准的常规重构可直接派 implement。Coordinator 读本机 `roster` 中各节点的 role 和 strengths，按专长拆解任务、选人和验收。`doctor` 显示生效的角色、负责人和通讯录。通讯录描述只供选人参考。每个节点自己执行发件权限检查。默认 `allow_worker_to_worker_task=false`，只接受 `coordinator_id` 或保留身份 `human` 派发的 task；显式设为 true 可开放已登记节点互派。任一方式仍须通过项目、发件人、操作、信任和宿主权限检查。
 
-换负责人时，在相关节点修改 `coordinator_id`，同时把新旧负责人各自的 `role` 调整为 coordinator / worker。在已有项目发件人范围内即可生效。停止旧 daemon/watch，保存配置并重新启动，CLI 单次命令会重新读取。旧配置不自动改写，缺字段时负责人取 human、互派关闭、通讯录为空；本机角色按 identity 是否等于负责人推导。升级时保留现有身份、项目、传输和状态目录。共享密钥仅证明请求来自该信任组，持有者可冒用信封中的任何身份，包括 human。
+换负责人时，在相关节点修改 `coordinator_id`，同时把新旧负责人各自的 `role` 调整为 coordinator / worker。在已有项目发件人范围内即可生效。停止旧 daemon/watch，保存配置并重新启动，CLI 单次命令会重新读取。旧配置不自动改写，缺字段时负责人取 human、互派关闭、通讯录为空；本机角色按 identity 是否等于负责人推导。升级时保留现有身份、项目、传输和状态目录。共享密钥仅证明请求来自该信任组，持有者可冒用信封中的任何身份，包括 human。可选的 `allow_coordinator_skill_upgrade` 默认关闭。开启后，协调端的 `_general` 升级请求须在项目内独立核实授权和 ZIP，登记逐单许可及固定安装目标。[升级授权](references/protocol.md#coordinator-upgrade-approval)
 
 `send --reply-to ID` 与 `send --rework-of ID` 可省略 `--project` 和 `--to`，从本机原信继承项目并回给原发件人。`blocked` 沿用负责人路由。独立信须指定收件人，项目默认 `_general`。未显式绑定时，常规操作在个人主目录的 `agent-bus-workspaces/_general` 中转交。以下命令接在 `bus.py --config FILE` 后，ID 取自实际回执。发送中文、多行、引号、`$var` 或 Markdown 正文时优先用 `--body-file body.txt`。文件与 `--body -` 均严格解码 UTF-8，只移除一个开头的 BOM，保留其余字符、空白和换行。PowerShell 5.1 的字符串管道会附加行结束符；需要精确保留末尾时用文件选项。自举源码通过管道交给 Python 前应按邀请将 `[Console]::InputEncoding` 和 `$OutputEncoding` 都设为 `[Text.UTF8Encoding]::new($false)`。普通短文本仍可用 `--body TEXT`。三种输入共用非空与 16 KiB 信封校验。
 
@@ -83,7 +83,7 @@ Sender 首选一次调用 `send ... --wait-reply`，使用宿主的退出唤醒�
 
 除下述 WorkBuddy Desktop 和 DeepSeek Harness 限制外，带侧边栏的 GUI 宿主，Worker Node 接通后，带头值守使用 Mailroom；Master Node 建站后可选。按人类确认建立可见、独立、置顶的 **📮 Agent Bus Inbox** 并运行 watch。先核实同配置的消费者，再请人类明确确认创建、置顶和启动。Antigravity 可用授权接口新建无项目会话，由新会话执行 `inbox pin --set-default-title` 并挂起 watch。Codex Desktop 必须阻塞在 watch --interval 5 调用内，禁止用短 yield_time_ms 后结束回合。其他 GUI 核实后台唤醒或阻塞能力，两者均不可用时说明需手动 poll。在原聊天给出回执里的 `standby.launch_prompt`，引导开窗、置顶和启动。
 
-WorkBuddy Desktop 适合发信或手动 poll，单次终端最多 600 秒；如需常驻，单独登录原生 CodeBuddy Code CLI 并验收桥接器后用 OS daemon。DeepSeek Harness 0.2.1.0 禁用作常驻带头 Inbox：job_output 循环约每 10 分钟唤醒模型消耗 token，且缺后台唤醒、跨会话派活和建聊置顶。按需手动 poll，或配置 DEEPSEEK_API_KEY 和已验收适配器后运行 OS daemon。原聊天必须按段落展示 `standby.original_chat` 的警告、模板与回报方式，按创建 ID、置顶回执、终端等待状态分别说明已完成或仅给出启动句。Inbox 只守信和转交，随时可改名。支持 OS daemon 时，用户随时可以要求“关掉置顶窗口切纯后台 daemon”；另行确认后，停止原 watch 和重挂、验证唯一 daemon，再归档会话，此后侧边栏不再显示它。仅准备远端部署时，展示 `original_chat` 并说明仍待建站。接着可邀请设备或登记本机项目。[操作与交付示例](references/harness-adapters.md#post-enrollment-standby-activation)
+WorkBuddy Desktop 适合发信或手动 poll，单次终端最多 600 秒；如需常驻，单独登录原生 CodeBuddy Code CLI，按 workbuddy 适配器完成项目回执验收后使用 OS daemon。DeepSeek Harness 0.2.1.0 禁用作常驻带头 Inbox：job_output 循环约每 10 分钟唤醒模型消耗 token，且缺后台唤醒、跨会话派活和建聊置顶。按需手动 poll，或配置 DEEPSEEK_API_KEY 和已验收适配器后运行 OS daemon。原聊天必须按段落展示 `standby.original_chat` 的警告、模板与回报方式，按创建 ID、置顶回执、终端等待状态分别说明已完成或仅给出启动句。Inbox 只守信和转交，随时可改名。支持 OS daemon 时，用户随时可以要求“关掉置顶窗口切纯后台 daemon”；另行确认后，停止原 watch 和重挂、验证唯一 daemon，再归档会话，此后侧边栏不再显示它。仅准备远端部署时，展示 `original_chat` 并说明仍待建站。接着可邀请设备或登记本机项目。[操作与交付示例](references/harness-adapters.md#post-enrollment-standby-activation)
 
 ## Inbox 不污染铁律
 只读观测使用 `bus.py --config FILE board` 查看工单 JSON，`dashboard` 打开回环服务（加 `--open` 启动浏览器），`dashboard --snapshot NEW.html` 导出含消息正文的离线快照。窗口与权限详见[协议](references/protocol.md#只读观测)。

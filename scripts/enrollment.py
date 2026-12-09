@@ -30,6 +30,11 @@ def audited_files():
         path = ROOT / name
         need(path.resolve() == path and path.is_file() and path.stat().st_size < 2 * 1024 * 1024, "Invalid release member")
         data[name] = path.read_bytes()
+    verify_manifest(data)
+    return data
+
+
+def verify_manifest(data):
     test = data["tests/test_bus.py"].decode().replace("\r\n", "\n")
     constants = {}
     for node in ast.parse(test).body:
@@ -45,7 +50,6 @@ def audited_files():
         if name == "tests/test_bus.py":
             text = text.replace('SELF_SEAL = "' + expected[name] + '"', 'SELF_SEAL = ""', 1)
         need(sha(text.encode()) == expected[name], "Installed source differs from the reviewed release: " + name)
-    return data
 
 
 def pack(data):

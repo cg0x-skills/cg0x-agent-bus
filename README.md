@@ -1,16 +1,93 @@
-# Agent Bus
+# Agent Bus（`cg0x-agent-bus`）
 
-让一个项目聊天把任务交给另一个已登记的 Agent，并在原线程收到完成或阻塞回执。每台设备自己保管凭据、工作目录和操作权限。
+> 轻量、异步、本地优先的多宿主 AI Agent 任务总线。让任意项目聊天把任务交给另一台设备或另一款客户端里的已登记 Agent，并在原对话线程收回 `done`、`answer` 或带高危红线说明的 `blocked` 回执。每台设备独立保管自己的凭据、工作目录与执行权限。
 
-> **永远不要在置顶的 📮 Agent Bus Inbox 中下达项目指令或讨论业务，改名后也一样。** 它负责等信和转交。在日常聊天或项目聊天里复制下面这句，把三个占位符换成实际内容。
-
-```text
-请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。
+```mermaid
+flowchart LR
+  S["Master Sender (项目/日常聊天)"] -->|"bus.py send --wait-reply"| H["Transport: local-dir / HTTPS Hub / SSH Tunnel"]
+  H -->|"watch / poll / OS daemon"| M["Worker Mailroom 或 Native CLI Adapter"]
+  M -->|"dispatch 到授权 workspace"| E["Worker Executor (独立项目会话 / 无头进程)"]
+  E -->|"done / answer / blocked (--reply-to 原单)"| H
+  H -->|"回执直达原派单线程"| S
 ```
 
-## 安装与建站
+---
 
-需要 Git 和 Python 3.9 或更高版本。打开终端，进入你选择的目录，然后运行：
+## 一、`hub.token` 什么时候需要？（传输安全模型）
+
+先把最核心的传输鉴权边界说清楚：**`local-dir` 模式完全零密钥、零服务端、零端口**。是否需要 `hub.token` 取决于你的传输形态：
+
+| 部署场景 | 传输类型 (`transport.type`) | 是否需要 `hub.token` | 说明与密钥存放 |
+| --- | --- | --- | --- |
+| **同机多宿主 / 多客户端协作**（默认推荐） | `local-dir`（共享目录队列） | **不需要** | 直接依托本机共享目录读写与 SQLite 本地账本完成投递、防重与回执归档，无网络端口、无守护进程、无密钥。 |
+| **同机多窗口实时 HTTP 看板或 Hub** | `http-hub`（`127.0.0.1` 回环） | **本机自动生成（无需跨机分发）** | `setup` 可生成回环静态配置与本地随机密钥文件，仅限本机回环访问；日常同机轻量协作优先直接用 `local-dir`。 |
+| **跨设备协作**（Windows / macOS / 云主机） | `http-hub`（可信 HTTPS Hub 或 SSH 隧道映射 `127.0.0.1:<PORT>`） | **需要（共享组密钥）** | 由管理员或建站端持有并在入网时通过私密渠道下发；各节点将密钥写入本机私有文件，通过 `transport.token_file` 引用（禁止写进公开仓库或聊天消息）。 |
+
+> 密钥安全边界：共享 `hub.token` 证明 HTTP 请求来自该信任组，因此组内持钥者可在网络层声明任意发件人身份。高风险写入、跨区授权与红线审批仍依赖**各接收端本机的 `projects` / `workspace_scope` 白名单与安全拦截**。
+
+---
+
+## 二、满血状态能力全景
+
+当主节点（Coordinator）与工作节点（Worker）均以完整能力接入时，`cg0x-agent-bus` 提供以下完整能力闭环：
+
+1. **跨宿主、跨设备异步工单总线**：
+   - 使用统一的标准库 Python CLI（`scripts/bus.py`）与精简 `SKILL.md` 协议，打破 IDE、桌面端与 CLI 工具之间的墙。
+   - **一次命令发单并阻塞等回执**：Sender 调用 `send ... --wait-reply` 默认最长等待 8 小时（上限 24 小时），内部仅做只读 `history` 轮询；收到 `blocked` 时人工介入处理后直接用 `wait-reply --reply-to TASK_ID --after-id BLOCKED_ID` 续等，无需重发任务。
+2. **线程血缘与防环状态机**：
+   - 每条任务绑定唯一 `message_id` 与 `thread_id`，`send --reply-to` 与 `--rework-of` 自动从本机原信继承 `--project` 与收件人。
+   - 内置 `hop` / `max_hops` 跳数边界、`distinct_fields` 严格 JSON 信封校验、16 KiB 短消息门限（超长产物通过离线传递或私有 Artifact Ref 交接），以及 `park` / `held list` / `held retry` / `held discard` 暂存重试队列。
+3. **传达室（Mailroom）+ 执行会话（Executor）角色分权**：
+   - 置顶独立 **📮 Agent Bus Inbox** 专职守信（`watch --interval 5`）、分拣、派发与 `ack ID --handoff-receipt RECEIPT` 归档，严禁在 Inbox 中混入具体业务上下文。
+   - Executor 在明确登记的授权工作区中接收独立项目聊天或无头进程，新任务自动创建独立项目聊天，同线程返工优先复用原承接聊天。
+   - 支持精确别名直投、模糊别名 `dispatch --target-project ALIAS` 转投、授权时 `--create-project` 新建工程，以及未绑定专项时的 `_general` 通用任务池。
+4. **零信任盲入 / 点名入网与自愈运维**：
+   - 支持点名预批一次性邀请：内含 SHA-256 树指纹校验、TTL 有效期与原子回退，`invite claim` 支持 `--ssh-host` 自动渲染平台常驻隧道模板并完成 `report` → `pong` 双向握手验证（双方显示 `connected`）。
+   - 提供 `doctor` 本机体检、`board` JSON 工单与活跃心跳、`dashboard --open` 本地只读回环看板、`dashboard --snapshot` 离线 HTML 快照、`tunnel status` 隧道状态检查，以及 `inbox heal --harness antigravity` 孤立监听恢复。
+   - 支持基于独立审核与 SHA-256 校验包的可回滚 `skill upgrade`；工作节点默认关闭协调端自升级（`allow_coordinator_skill_upgrade: false`），显式开启并在本机配置中登记经独立核验的 `coordinator_skill_upgrade_grant`（含原信 `envelope_sha256`、`artifact_ref`、制品 `sha256`、基线 `installed_tree_sha256`、`install_dir` 及 `upgrade-artifacts/<artifact_ref>.zip` 暂存包）后，可由受控更新器完成经 `_general` 下发的 `skill-upgrade` 并自动回报 `done`；缺少本机授权或任一摘要不符时仍转项目内人工确认（六类高危操作红线完整保留）。
+5. **原生无头 CLI 后台守信（OS `daemon`）与原生红线保护**：
+   - 对已验证的原生 CLI（`codex`、`claude`、`workbuddy` 即 CodeBuddy CLI），可直接运行后台 `daemon`：空闲仅轮询，来单后在授权目录内拉起受控原生子进程并自动回收结构化回执回传 Sender。
+   - 全链路内置六类保护效果枚举（`git-push`、`delete-data`、`external-send`、`credentials`、`funds`、`outside-workspace`）：未获本地确认前必须原地停下，向发件人/协调者回报 `blocked` 及对应 `safety_effect`。
+
+---
+
+## 三、不同 Worker 宿主的适配与功能降级矩阵
+
+不同 AI 宿主在“创建/置顶会话、跨聊天转交、命令退出自动唤醒、终端最长阻塞时间、原生无头 CLI”五个底层能力上差异明显。`cg0x-agent-bus` 会通过 `harness-check` 如实判定宿主档位，缺失的宿主能力会按明确边界平滑降级，不会强行模拟不可靠的后台唤醒：
+
+| 宿主（Harness） | 能力档位 | 可用全套功能 | 会消失 / 降级的能力与表现 | 推荐接入模式 |
+| --- | --- | --- | --- | --- |
+| **Antigravity Desktop** | **满血 GUI 协调 + 工作节点** | 程序化建聊、置顶默认 Inbox 标题、命令退出自动唤醒聊天、孤立 Inbox 一键恢复（`inbox heal`） | 当作纯无头执行时，亦可将具体项目绑定外部 CLI 适配器 | Headed 置顶 Inbox（后台 `watch` 退出唤醒） |
+| **Codex Desktop + Codex CLI (`codex`)** | **满血工作节点（GUI / 无头双修）** | 独立置顶 Inbox 阻塞 `watch`；按项目建聊分派；搭配原生 `codex` CLI 可用 `exec`/`queue` 无头自动执行与沙箱隔离 | Desktop GUI 新建项目聊天与高危动作仍保留本机确认提示；部分宿主终端需要显式长阻塞等待而非短超时退出 | GUI 长阻塞 `watch` 或 OS `daemon`（`codex` CLI） |
+| **Claude Code CLI (`claude` / `claude.exe`)** | **原生无头全自动执行 (`headless-auto`)** | 验收原生 PE/Mach-O 后直接走 OS `daemon`；`dontAsk` 权限模式 + 本地配置文件内 `settings` 授权 + `--json-schema` 强结构化回执；撞六类红线自动转 `blocked` | 无独立 GUI Inbox 侧边栏窗口；无法在桌面侧边栏里人工“看着挑项目”，由已配置 `projects` 与 `harness-check` 验收范围决定接单边界 | 原生 OS `daemon`（Windows `.exe` / macOS 真实 `realpath` 二进制） |
+| **CodeBuddy Code CLI (`codebuddy` / `codebuddy.exe`)** | **原生无头全自动执行 (`headless-auto`)** | 原生 `workbuddy` CLI 适配器；支持隔离 `TEMP` 原生探针校验、`--permission-mode dontAsk`、`--settings` 配置目录授权与结构化 JSON 数组回执解析，`done`/`blocked` 自动上行 | 无常驻 Desktop GUI 传达室；需先通过 `codebuddy` 独立登录认证并配置站点内白名单工具权限 | 原生 OS `daemon`（`adapter.type = "workbuddy"`） |
+| **WorkBuddy Desktop 5.x** | **守信半自动 (`watch-manual`)** | 正常发单、手动执行 `poll` 领单、在当前聊天直接执行并按 `--reply-to` 回报。成功交接后用 `ack ID --handoff-receipt RECEIPT` 归档，弃件才用 `--discard` | **桌面端降级项**：无程序化建聊、无置顶 API、无跨聊天投递工具；终端默认超时 120 秒、硬上限 600 秒，且后台进程退出不能可靠唤醒已结束对话。**无法维持 7×24 常驻 GUI Inbox** | 桌面发单 / 按需手动 `poll`；需要无人值守自动收单时改用 CodeBuddy CLI 跑 OS `daemon` |
+| **DeepSeek Harness Desktop (0.2.1.0)** | **手动 / CLI 双轨 (`watch-manual` → OS `daemon`)** | 桌面版可按需 `poll` 与发单；配置 `DEEPSEEK_API_KEY` 并在本地验证 Windows `DeepSeek Harness.exe` + `app.asar` 指纹后支持原生 OS `daemon` | 桌面 GUI 缺少跨聊天派单与建聊置顶，循环输出约每 10 分钟唤醒一次模型并消耗 token，**禁用作常驻带头 Inbox** | 按需手动 `poll`，或配好凭据运行 OS `daemon` |
+| **Kimi / ZCode** | **手动接单 (`watch-manual`)** | 可通过 Inbox 手动 `poll` 收单与手工回报 | Kimi Work 侧重幻灯片与群聊工具；ZCode 无头 CLI 尚待验证。两者均缺少内置一键自动化无头适配器，需手工接单或自配项目桥接 | 手动 `poll` / 外部人工交接 |
+
+> 自检方法：随时在任意机器执行 `python -I -B -X utf8 scripts/bus.py --config CONFIG harness-check --harness workbuddy`（将末项替换为 `claude` / `codex` / `antigravity` / `deepseek-harness` / `kimi` / `zcode`），即可现场看到当前机器的 `mode`、`cli_status` 与 `binding_status`。
+
+---
+
+## 四、对比主流多 Agent 方案的差异与设计优势
+
+市面上大多数多 Agent 方案聚焦“单框架内编排角色”或“中心化网关代理”，而 `cg0x-agent-bus` 解决的是**跨厂商客户端、跨操作系统、以本地用户主权为中心的多工具协作**问题：
+
+| 对比维度 | 编排框架（AutoGen / CrewAI / LangGraph 等） | 重型代理网关 / 全互联协议（A2A / MCP Agent Mail / 常驻代理总线） | 多 Agent 共享上下文群聊 | **`cg0x-agent-bus` 设计取舍** |
+| --- | --- | --- | --- | --- |
+| **运行依赖与体积** | 强绑定 Python/Node 运行时与整套 SDK、状态图依赖 | 需部署网关服务端、鉴权中心及各宿主 MCP/SDK 插件 | 依赖同一套平台内多角色编排运行时 | **纯 Python 3.9+ 标准库零三方依赖**，完整技能包仅 13 个文件；同机免配置直接用 |
+| **异构宿主兼容性** | 各智能体运行在同一进程/框架调用栈内 | 要求接入端支持统一 MCP/Agent Card 协议 | 通常局限于同一厂商产品内部 | **CLI + 百行精简 `SKILL.md` 通用接口**：Antigravity、Codex、Claude Code、CodeBuddy、WorkBuddy Desktop 混编互通，各自保留原生计费与模型 |
+| **上下文与 Token 成本** | 流程状态随框架图传递，往往需重新适配提示词 | 常驻代理持续保活、拉取长事件流 | 所有 Agent 共享整条长历史，上下文极速膨胀且互相污染 | **工单异步通信 + 按项目独立会话 + 结果摘要回报**：待机期由零成本 `watch`/`daemon` 轮询承担，不唤醒大模型 |
+| **权限与高危防线** | 工具函数通常集中配置，较难区分跨端人为确认边界 | 多围绕网络鉴权（OAuth/JWT），对接收端本机目录隔离较弱 | 共用会话环境易导致高危指令误触发 | **接收端主权优先**：本机项目白名单 + 只读/实施操作分级 + 原生态工具授权 + 六类红线原地 `blocked` 回传审批 |
+| **降级诚实度与容错** | 假设全部节点同构在线 | 要求节点长连接在线、依赖心跳重连 | 一处阻塞易拖垮整条群聊链路 | **承认宿主差异**：桌面缺少跨聊能力就降级 `watch-manual`；支持 HTTP Hub 断网自动退避重连，支持离线快照排查 |
+
+一句话总结我们的核心思路：**用最克制的邮件总线协议，把调度权和工具主权还给各客户端本机，只在大模型真正需要思考或授权时才唤醒它。**
+
+---
+
+## 五、3 分钟快速上手
+
+需要 Python 3.9 及以上版本和 Git。打开终端执行：
 
 ```sh
 git clone https://github.com/cg0x-skills/cg0x-agent-bus.git
@@ -19,75 +96,69 @@ python -I -B -X utf8 scripts/bus.py --help
 python -I -B -X utf8 scripts/bus.py setup
 ```
 
-macOS 或 Linux 上可将 `python` 换成 `python3`。也可让支持技能的宿主加载此仓库根目录的 `SKILL.md`，在聊天中说“帮我建立 Agent Bus 收件箱”。每个身份需要独立的配置与账本。想自选配置时，在子命令前加 `--config FILE`。
+> macOS 或 Linux 请将示例中的 `python` 替换为 `python3`。支持加载技能目录的 AI 宿主也可直接加载仓库根目录的 `SKILL.md`，在对话中说明“帮我建立 Agent Bus 收件箱”。
 
-- **同机多宿主**默认使用共享目录 `local-dir`。无需配置服务器、端口或密钥。建站时选定身份、角色和可接单的项目别名。
-- **跨设备**选择可信 HTTPS Hub，或在受管设备间使用已授权的隧道。将密钥保存在每台设备的私有文件中，并用 `transport.token_file` 引用它。操作员从私密渠道传递入网信息。
-- **点名预批**适合已知 Worker。Master 开启预批策略，为指定身份签发一次性邀请并等待。Worker 先预览，在操作者已明确授权时一次执行安装和等待接通。双方显示 `connected` 表示完成了往返验证。[入网命令与恢复](references/protocol.md#blind-enrollment)
-- **使用 SSH 隧道时**，让远端 Hub 监听回环地址，先核对 SSH 主机身份，再用 `tunnel status` 检查本地转发。`tunnel render` 生成适合本机平台的常驻模板，供操作员审阅。Worker 可在认领时通过 `invite claim --ssh-host HOST` 指定已知主机并使用本机选择的密钥；长期守信前需要可持续使用的转发。[隧道与入网](references/protocol.md)
-- **接通后**，Antigravity 可使用能在命令退出时唤醒聊天的后台 `watch`；Codex Desktop 需让独立 Inbox 聊天保持阻塞等待。创建、置顶、启动均由操作员确认，并分别核对回执。Worker 在登记项目中工作，等待本地人工决定前先向 Master 报 `blocked`，完成后用同一个原任务 ID 报 `done`。[收件箱与回报流程](SKILL.md)
+### 收发室铁律与标准派单句
 
-## 登记可接单的工作区
+> **永远不要在置顶的 📮 Agent Bus Inbox 中下达项目指令或讨论业务，改名后也一样。**
+> 它专职守信与转交；请始终在日常聊天或项目聊天里使用下面这句模板发起派单：
 
-安装收尾运行 `workspace suggest` 查看本机候选目录。在 `workspace scope` 中选择允许访问的根目录、发件人和操作，先加 `--dry-run` 查看，再用 `--apply` 保存。新作用域默认提供只读评审 `review` 和常规开发 `implement`；已有授权保留原设置。只需要评审时显式选 `--operation review`。在已授权的 `implement` 范围内可重构仓内代码、精简文档、清理当前任务自建临时目录。不可逆删除用户或生产数据、删除外部素材、越界写入、修改凭据及公开外发需暂停并向项目操作员报 `blocked`。[工作区权限](references/protocol.md)
-
-精确命中本机项目时，Inbox 直接转交。项目名有出入时，`dispatch ID --dry-run` 会列出授权根目录下的候选。结合项目名和正文能确定唯一目标时，用 `dispatch ID --target-project ALIAS` 转投已有工程；仍有歧义时暂存，并向负责人回报可共享的候选别名。只有任务明确要求新建且本机允许时，才用 `dispatch ID --create-project` 建目录。新任务或本机账本缺少同线程转交记录时，Inbox 必须在目标工程新建独立项目聊天。同线程的返工或追问优先复用原承接聊天，原聊天不可用时再新建。
-
-在项目聊天执行 `send --reply-to 原任务ID --kind done --body "已完成"`，可省略 `--project` 和 `--to`。Bus 从本机原信继承项目并回给原发件人。`--rework-of` 也支持继承收件人。`blocked` 默认发给负责人。
-
-## 暂存与通用任务
-
-Inbox 暂时无法转交时，用 `park ID --reason 原因` 暂存并继续监听。`held list` 查看原因，`held retry ID` 让信件重新参与派发。操作员确认丢弃后，可用 `held discard ID` 归档。HTTP Hub 的待处理队列有读取窗口，极端积压的诊断和恢复方法见[协议](references/protocol.md#local-holds-and-general-tasks)。
-
-发送独立任务时省略 `--project` 可使用 `_general`，回复和返工会继承父信项目。通用任务默认在个人主目录的 `agent-bus-workspaces/_general` 中转交。接收端按本机权限决定是否接单。
-
-## 在派单聊天里等回执
-
-主节点（Master Node）的发件会话（Sender）用一次命令发单并等候回执。工作节点（Worker Node）采用带头值守时，由独立传达室（Mailroom）转交给登记项目的执行会话（Executor）。Executor 直接关联原单回报。把示例中的配置、收件人和项目换成已登记的值。
-
-```sh
-python -I -B -X utf8 scripts/bus.py --config CONFIG send --to reviewer --project example --operation review --body "核对项目说明" --wait-reply
+```text
+请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。
 ```
 
-发送成功时，stderr 立即给出传输 ID 和线程 ID。进程随后只读查询历史，Inbox 已归档的回执也能读到。默认每 5 秒查询一次，等待上限默认为 8 小时（28800 秒）。发单时可用 `--wait-timeout`、续等时可用 `--timeout` 覆盖，最长 24 小时（86400 秒）。等待期间无需模型轮询；宿主是否自动唤醒取决于它的退出通知或阻塞等待能力。收到回执或超时后，stdout 输出一份 JSON。若收到 `blocked`，处理完阻塞后可从该回执继续等待，无需重发任务。
+### 按角色快速配置要点
+
+1. **同机多宿主建站（免密钥）**：运行 `setup` 选择 `local-dir` 共享目录、设置本机 `identity` 与角色即可；随后通过 `workspace suggest` 和 `workspace scope ... --apply` 勾选允许接收任务的项目根目录（默认包含只读 `review` 与仓内 `implement`）。
+2. **跨设备点名入网（需私密渠道传递入网参数）**：
+   - Master 开启预批策略为指定身份签发一次性邀请，生成受校验码与 TTL 保护的入网包裹；
+   - Worker 预览后在操作员确认下安装并认领；经 SSH 隧道连接时可带 `--ssh-host HOST`，等待双方同时返回 `connected`；
+   - 将跨设备共享密钥独立存放在本机私有文件中，在配置中通过 `transport.token_file` 引用。
+3. **绑定原生无头 CLI（Claude Code / CodeBuddy CLI / Codex CLI）**：
+   - 先用 `harness-check --harness <NAME>` 确认环境处于候选可绑定状态，按指导核对原生可执行文件（Windows 仅限原生 `.exe`，macOS 须先 `realpath` 解析真实二进制，不绑定脚本包装器与符号链接）；
+   - 在站点配置的 `harness_checks.<NAME>` 中登记已独立核验的 `executable`、`sha256` 与 `help_sha256` 指纹，并用 `harness-check --harness <NAME> --project ALIAS` 验证原生就绪与验收状态；
+   - 在目标项目的 `adapter` 中配置 `type`（`"claude"` / `"workbuddy"` / `"codex"`）、`executable` 与站点配置目录内的只读/最小权限 `settings` 文件；
+   - 若使用 `workbuddy`（CodeBuddy CLI），请确认原生 `codebuddy` 已完成账号登录，并在站点授权的 `--settings` JSON 中写入显式工具白名单（例如 `{"permissions": {"allow": ["Bash", "Read", "Glob", "Grep"]}}`）。
+
+---
+
+## 六、常用命令速查
+
+所有子命令前均可加 `--config FILE` 指定站点配置：
 
 ```sh
+# 1. 发送工单并等待回执（默认等 8 小时，无需模型轮询）
+python -I -B -X utf8 scripts/bus.py --config CONFIG send --to reviewer --project demo --operation review --body "核对项目文档" --wait-reply
+
+# 2. 收到 blocked 并在本地/目标端授权处理后，直接从该阻塞回执继续等待
 python -I -B -X utf8 scripts/bus.py --config CONFIG wait-reply --reply-to TASK_ID --after-id BLOCKED_ID
-```
 
-## 查看工单与监听状态
+# 3. 节点健康与宿主适配器验收检查
+python -I -B -X utf8 scripts/bus.py --config CONFIG doctor
+python -I -B -X utf8 scripts/bus.py --config CONFIG harness-check --harness workbuddy --project demo
 
-在站点配置所在的设备运行以下命令。board 输出工单和监听状态的 JSON，dashboard 提供只读回环页面。离线快照包含所选窗口的消息正文，请按原信的访问范围保存与分享。
+# 4. 收件箱监听与后台无头守护（同一站点仅运行一个消费者）
+python -I -B -X utf8 scripts/bus.py --config CONFIG watch --interval 5
+python -I -B -X utf8 scripts/bus.py --config CONFIG daemon --interval 5
 
-```sh
+# 5. 工单看板与离线 HTML 快照（快照包含消息正文，请按敏感度保管）
 python -I -B -X utf8 scripts/bus.py --config CONFIG board
 python -I -B -X utf8 scripts/bus.py --config CONFIG dashboard --open
-python -I -B -X utf8 scripts/bus.py --config CONFIG dashboard --snapshot NEW.html
+python -I -B -X utf8 scripts/bus.py --config CONFIG dashboard --snapshot board.html
 ```
 
-同一站点只运行一个消费者。可见 Inbox 使用 `watch` 等待来信，已配置后台投递的站点可用 `daemon`。两者遇到临时网络读错会持续重连，默认退避最长 60 秒。看板显示监听心跳和重连状态。
+---
 
-Antigravity 的监听异常时，先用 `inbox heal --harness antigravity` 预览。核对列出的独立会话及拟归档目标，确认后再加 `--apply`。切换前让原消费者正常退出，置顶和重新开始守信分别核对宿主回执。[监听与恢复](references/protocol.md)
+## 七、延伸阅读与离线测试
 
-## 用 Claude Code 接单
+- 完整通信信封、传输恢复、暂存队列与升级机制：[协议规范 (`references/protocol.md`)](references/protocol.md)
+- 各宿主 CLI 绑定规则、权限模型与适配器参数参考：[宿主适配指南 (`references/harness-adapters.md`)](references/harness-adapters.md)
+- 收发室工作流与六类高风险动作约束：[技能定义 (`SKILL.md`)](SKILL.md)
 
-在接收端已信任的项目中，将 `adapter.type` 设为 `claude`，并为 `executable` 指定已核验的原生文件绝对路径。Windows 选用 PE 格式的 `claude.exe`；macOS 用 `realpath` 找到实际的 Mach-O 文件再绑定。脚本、符号链接和联接点不能作为绑定入口。
+在仓库根目录执行完整离线单元测试（零网络、零外部 LLM 调用）：
 
-适配器在登记工作区中通过 UTF-8 标准输入派单，使用 `--json-schema` 请求回执。有效的 `structured_output` 优先；只有该字段缺失或为 null 时才解析正文。任务完成报 `done`，回答问题报 `answer`，涉及受保护操作先报 `blocked`。
-
-权限模式默认 `dontAsk`，也可按宿主能力选择 `plan`、`acceptEdits` 或 `auto`。由本机操作员配置工具授权，显式 `settings` 文件须位于站点配置目录内。用 `harness-check --harness claude --project ALIAS` 检查原生帮助与项目验收状态。[Claude Code 配置与验收](references/harness-adapters.md#claude-code)
-
-## 宿主怎么选
-
-在克隆目录运行 `python -I -B -X utf8 scripts/bus.py harness-check --harness workbuddy`。可将最后一个参数换成下表的名称。没有通过项目级验收时，可用独立 Inbox 收信，由操作员转交项目。
-
-| 宿主参数 | 已核对的能力与安装入口 |
-| --- | --- |
-| `workbuddy` | Windows WorkBuddy Desktop 5.x 实测支持会话改名，缺少程序化建聊、置顶及跨聊天投递。终端默认 120 秒、上限 600 秒，后台退出无法可靠唤醒已结束的聊天。桌面端可发信或手动 `poll`。需要常驻时可单独安装并登录 CodeBuddy Code CLI，验收适配器后接入 OS `daemon`。[安装与登录](https://cloud.tencent.com/document/product/1831/137000) |
-| `deepseek-harness` | 桌面版 0.2.1.0 按需手动 `poll`。循环 `job_output` 约每 10 分钟会唤醒模型，不能用作常驻 Inbox。配好 `DEEPSEEK_API_KEY` 并验收适配器后，可使用 OS 后台 `daemon`。[官方安装](https://github.com/deepseek-ai/deepseek-harness) |
-| `zcode` | 已核实桌面技能导入。独立无头接口尚待确认，使用 Inbox 人工转交。[桌面安装](https://zcode.z.ai/en/docs/install) |
-| `kimi` | 已查 Kimi Work 的工具用于幻灯片和群聊。独立的 Kimi Code CLI 提供非交互提示词和流式输出，需单独配置项目桥接。[CLI 安装](https://www.kimi.com/en/help/kimi-code/preparation) |
-
-完整的宿主参数、受控适配器和验收条件见[宿主指南](references/harness-adapters.md)。在克隆目录运行 `python -B -X utf8 tests/test_bus.py` 可执行离线单测。内嵌邀请只分发经校验的 13 个技能文件。通过邀请安装的 Worker 可用经独立核验的 ZIP 升级；Git 克隆目录由 Git 管理。[升级与恢复](references/protocol.md#station-maintenance)
+```sh
+python -B -X utf8 tests/test_bus.py
+```
 
 按 [Apache License 2.0](LICENSE) 分发。

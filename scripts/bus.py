@@ -18,6 +18,7 @@ import tempfile
 import threading
 import uuid
 import unicodedata
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claim
@@ -385,10 +386,19 @@ CLAUDE_RESULT_SCHEMA = json.dumps({
         "safety_effect": {"type": "string", "enum": sorted(RESERVED)},
     },
 }, separators=(",", ":"))
-CLAUDE_SETTING_SOURCES = ("user", "project", "local")
+PRINT_SETTING_SOURCES = ("user", "project", "local")
 CLAUDE_ADAPTER_KEYS = {"type", "executable", "permission_mode", "model", "settings", "setting_sources",
                        "allowed_tools", "disallowed_tools", "add_dirs", "max_budget_usd", "no_session_persistence",
                        "timeout_seconds"}
+
+
+WORKBUDDY_ADAPTER_KEYS = {"type", "executable", "permission_mode", "model", "settings", "setting_sources",
+                          "allowed_tools", "disallowed_tools", "timeout_seconds"}
+
+
+def workbuddy_binary_name(path):
+    name = Path(path).name
+    return name.casefold() == "codebuddy.exe" if os.name == "nt" else name == "codebuddy"
 
 
 def claude_binary_name(path):
@@ -405,6 +415,59 @@ def claude_binary_name(path):
             and all(c.isascii() and (c.isalnum() or c in ".-_+") for c in version))
 
 
+def configured_path(config_dir, value):
+    require(isinstance(value, str) and value.strip(), "Expected a configured local path")
+    path = config_dir / Path(value).expanduser()
+    require(local_file_path(path), "Expected a local path without links or traversal")
+    return path.resolve()
+
+
+def print_options(adapter, config_dir):
+    args = []
+    if "model" in adapter:
+        model = adapter["model"]
+        require(isinstance(model, str), "Invalid model")
+        model = model.strip()
+        require(0 < len(model) <= 160 and not model.startswith("-") and model.isprintable()
+                and not any(c.isspace() for c in model), "Invalid model")
+        args += ["--model", model]
+
+    if "settings" in adapter:
+        path = configured_path(config_dir, adapter["settings"])
+        require(path.is_relative_to(config_dir.resolve()) and path.is_file(), "Choose a settings file inside the configuration directory")
+        args += ["--settings", str(path)]
+    if "setting_sources" in adapter:
+        sources = adapter["setting_sources"]
+        if isinstance(sources, str):
+            sources = sources.split(",")
+        require(isinstance(sources, list) and sources and all(isinstance(s, str) for s in sources), "Invalid setting_sources")
+        sources = [s.strip() for s in sources]
+        require(all(s in PRINT_SETTING_SOURCES for s in sources) and len(set(sources)) == len(sources), "Invalid setting_sources")
+        args += ["--setting-sources", ",".join(sources)]
+    for key, flag in (("allowed_tools", "--allowedTools"), ("disallowed_tools", "--disallowedTools")):
+        if key in adapter:
+            items = adapter[key]
+            require(isinstance(items, list) and items, "Expected a nonempty tool list")
+            for item in items:
+                require(isinstance(item, str) and 0 < len(item) <= 256 and item == item.strip()
+                        and item.isprintable() and not item.startswith("-") and "," not in item, "Invalid tool rule")
+            args += [flag, ",".join(items)]
+    return args
+
+
+def workbuddy_argv(adapter, config_dir):
+    require(isinstance(adapter, dict) and set(adapter) <= WORKBUDDY_ADAPTER_KEYS, "Invalid WorkBuddy adapter configuration")
+    raw = adapter.get("executable")
+    require(isinstance(raw, str) and raw.strip(), "Configure an absolute native CodeBuddy executable")
+    exe = Path(raw)
+    require(exe.is_absolute() and workbuddy_binary_name(exe) and native_file(exe), "Configure an absolute native CodeBuddy executable")
+    mode = adapter.get("permission_mode", "dontAsk")
+    require(mode in ("dontAsk", "plan", "acceptEdits", "auto"), "Unsupported WorkBuddy permission_mode")
+    timeout = adapter.get("timeout_seconds", 300)
+    require(type(timeout) in (int, float) and 0 < timeout <= 86400, "Invalid WorkBuddy timeout_seconds")
+    return [str(exe), "-p", "--output-format", "json", "--permission-mode", mode] + print_options(adapter, config_dir)
+
+
 def claude_argv(adapter, config_dir):
     require(isinstance(adapter, dict) and set(adapter) <= CLAUDE_ADAPTER_KEYS, "Invalid Claude adapter configuration")
     raw = adapter.get("executable")
@@ -414,45 +477,12 @@ def claude_argv(adapter, config_dir):
     mode = adapter.get("permission_mode", "dontAsk")
     require(mode in CLAUDE_PERMISSION_MODES, "Unsupported Claude permission_mode")
     args = [str(exe), "-p", "--output-format", "json", "--json-schema", CLAUDE_RESULT_SCHEMA, "--permission-mode", mode]
-    if "model" in adapter:
-        model = adapter["model"]
-        require(isinstance(model, str), "Invalid Claude model")
-        model = model.strip()
-        require(0 < len(model) <= 160 and not model.startswith("-") and model.isprintable()
-                and not any(c.isspace() for c in model), "Invalid Claude model")
-        args += ["--model", model]
-
-    def configured_path(value):
-        require(isinstance(value, str) and value.strip(), "Expected a configured local path")
-        path = config_dir / Path(value).expanduser()
-        require(local_file_path(path), "Expected a local path without links or traversal")
-        return path.resolve()
-
-    if "settings" in adapter:
-        path = configured_path(adapter["settings"])
-        require(path.is_relative_to(config_dir.resolve()) and path.is_file(), "Choose a settings file inside the configuration directory")
-        args += ["--settings", str(path)]
-    if "setting_sources" in adapter:
-        sources = adapter["setting_sources"]
-        if isinstance(sources, str):
-            sources = sources.split(",")
-        require(isinstance(sources, list) and sources and all(isinstance(s, str) for s in sources), "Invalid setting_sources")
-        sources = [s.strip() for s in sources]
-        require(all(s in CLAUDE_SETTING_SOURCES for s in sources) and len(set(sources)) == len(sources), "Invalid setting_sources")
-        args += ["--setting-sources", ",".join(sources)]
-    for key, flag in (("allowed_tools", "--allowedTools"), ("disallowed_tools", "--disallowedTools")):
-        if key in adapter:
-            items = adapter[key]
-            require(isinstance(items, list) and items, "Expected a nonempty Claude tool list")
-            for item in items:
-                require(isinstance(item, str) and 0 < len(item) <= 256 and item == item.strip()
-                        and item.isprintable() and not item.startswith("-") and "," not in item, "Invalid Claude tool rule")
-            args += [flag, ",".join(items)]
+    args += print_options(adapter, config_dir)
     if "add_dirs" in adapter:
         dirs = adapter["add_dirs"]
         require(isinstance(dirs, list) and dirs, "Expected configured Claude directories")
         for entry in dirs:
-            path = configured_path(entry)
+            path = configured_path(config_dir, entry)
             require(path.is_dir(), "Claude add_dirs entry must be a directory")
             args += ["--add-dir", str(path)]
     for key, limit in (("max_budget_usd", 1000), ("timeout_seconds", 86400)):
@@ -469,16 +499,26 @@ def claude_argv(adapter, config_dir):
 
 
 def parse_claude_result(raw):
-    outer_error = "Claude Code did not return a valid result envelope; inspect receipt before retry"
+    return parse_print_result(raw, "Claude Code")
+
+
+def parse_workbuddy_result(raw):
+    return parse_print_result(raw, "CodeBuddy")
+
+
+def parse_print_result(raw, host):
+    outer_error = f"{host} did not return a valid result envelope; inspect receipt before retry"
     try:
         outer = json.loads(raw.decode("utf-8"), object_pairs_hook=distinct_fields)
     except ValueError:
         raise ValueError(outer_error) from None
+    if host == "CodeBuddy" and isinstance(outer, list):
+        outer = next((item for item in reversed(outer) if isinstance(item, dict) and item.get("type") == "result"), None)
     require(isinstance(outer, dict) and outer.get("type") == "result", outer_error)
-    require(outer.get("is_error") is False, "Claude Code returned an error result; inspect receipt before retry")
+    require(outer.get("is_error") is False, f"{host} returned an error result; inspect receipt before retry")
     invalid = "Headless answer lacks a structured project result; inspect receipt before retry"
     structured = outer.get("structured_output")
-    if structured is not None:
+    if structured is not None and (host == "Claude Code" or isinstance(structured, dict) and "agent_bus_result" in structured):
         require(isinstance(structured, dict) and "agent_bus_result" in structured, invalid)
         return structured
     body = outer.get("result")
@@ -547,6 +587,8 @@ class Bus:
         expected = "coordinator" if self.me == self.coordinator else "worker"
         self.role = self.cfg.get("role", expected)
         require(self.role == expected, "role must agree with identity and coordinator_id")
+        self.allow_coordinator_skill_upgrade = self.cfg.get("allow_coordinator_skill_upgrade", False)
+        require(type(self.allow_coordinator_skill_upgrade) is bool, "allow_coordinator_skill_upgrade must be boolean")
         self.allow_worker_tasks = self.cfg.get("allow_worker_to_worker_task", False)
         require(type(self.allow_worker_tasks) is bool, "allow_worker_to_worker_task must be boolean")
         self.roster = self.cfg.get("roster", {})
@@ -1111,6 +1153,22 @@ class Bus:
             require(not create_project or alias != GENERAL_PROJECT, "Cannot create _general with --create-project")
         if p["kind"] in TERMINAL:
             return "notice", None
+        if p["operation"] == "skill-upgrade":
+            if (override or not self.allow_coordinator_skill_upgrade or self.role != "worker" or
+                    alias != GENERAL_PROJECT or p["kind"] != "task" or p["from"] != self.coordinator):
+                return "blocked", "operation_not_allowed"
+            project = self.cfg["projects"].get(alias)
+            if project is None and scope is not None:
+                maintenance.validate_scope(scope, self.cfg)
+            binding = project if project is not None else scope
+            if binding is not None and p["from"] not in binding.get("senders", []):
+                return "blocked", "project_or_sender_unregistered"
+            op = (project or {}).get("operations", {}).get("skill-upgrade", {})
+            if op.get("effect") in RESERVED:
+                return "blocked", "protected_effect"
+            if op and (op.get("effect") != "routine" or "task" not in op.get("kinds", [])):
+                return "blocked", "operation_not_allowed"
+            return self.upgrade_route(row)
         if p["kind"] == "task":
             if ("rework_of" in p and p["from"] != self.coordinator or
                     not self.allow_worker_tasks and p["from"] not in (self.coordinator, "human")):
@@ -1126,6 +1184,25 @@ class Bus:
                 return "blocked", "operation_not_allowed"
             return self.scoped_route(row, roots, scope, target_project, create_project, preview)
         return self.registered_route(project, p)
+
+    def upgrade_route(self, row):
+        fingerprint = envelope_digest(row)
+        review = dict(reason="Project confirmation required for station skill upgrade", envelope_sha256=fingerprint,
+                      instruction=maintenance.operation_instruction("skill-upgrade"))
+        current = self.bound_config()
+        if current.get("allow_coordinator_skill_upgrade") is not True:
+            return "blocked", "operation_not_allowed"
+        grant = current.get("coordinator_skill_upgrade_grant")
+        keys = {"envelope_sha256", "artifact_ref", "sha256", "installed_tree_sha256", "install_dir"}
+        if (current != self.cfg or not isinstance(grant, dict) or set(grant) != keys or
+                not all(isinstance(v, str) and v for v in grant.values()) or
+                grant["envelope_sha256"] != fingerprint or grant["artifact_ref"] != row["payload"]["artifact_ref"]):
+            return "manual", review
+        try:
+            maintenance.station_upgrade(self.file.parent, grant, apply=False)
+        except (OSError, ValueError, KeyError, SyntaxError, TypeError, zipfile.BadZipFile) as exc:
+            return "manual", dict(review, review_reason=str(exc))
+        return "station-upgrade", grant
 
     def registered_route(self, project, p):
         if not project or p["from"] not in project.get("senders", []):
@@ -1148,6 +1225,8 @@ class Bus:
             deepseek_argv(project["adapter"])
         if project.get("adapter", {}).get("type") == "claude":
             claude_argv(project["adapter"], self.file.parent)
+        if project.get("adapter", {}).get("type") == "workbuddy":
+            workbuddy_argv(project["adapter"], self.file.parent)
         return "dispatch", (project, op)
 
     def scoped_route(self, row, roots, scope, target_project, create_project, preview):
@@ -1236,6 +1315,8 @@ class Bus:
         if decision == "headed-auto" and not headed:
             return dict(detail, id=rid, decision=decision, delivered=False)
         if dry:
+            if decision == "station-upgrade":
+                return dict(detail, id=rid, decision=decision, delivered=False)
             return {"id": rid, "decision": decision, "reason": detail if decision == "blocked" else None, "delivered": False,
                     **(dict(detail, next=claim.HEADED_GUIDE) if decision == "headed-auto" else
                        detail if decision == "manual" and detail else {})}
@@ -1276,7 +1357,7 @@ class Bus:
                 prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?",
                                      (p["message_id"],)).fetchone()
                 if prior is None:
-                    return {"id": rid, "decision": decision, "delivered": False}
+                    return dict(detail or {}, id=rid, decision=decision, delivered=False)
                 require(prior == (fingerprint, "delivered"), "Manual delivery needs operator reconciliation")
                 return {"id": rid, "decision": "already-delivered", "delivered": True}
             if retry:
@@ -1296,10 +1377,15 @@ class Bus:
                           reason=detail, retry=retry)
             else:
                 decision = "blocked-at-hop-limit"
+        elif decision == "station-upgrade":
+            require(self.bound_config() == self.cfg, "Upgrade approval changed; review locally")
+            result = maintenance.station_upgrade(self.file.parent, detail, apply=True)
+            self.forward_result(row, dict(agent_bus_result=1, message_id=p["message_id"], kind="done",
+                                          body="Verified station skill ZIP " + result["sha256"] + " (" + result["state"] + ")"))
         elif decision == "dispatch":
             project, op = detail
             receipt = self.adapter(project, op, row)
-            if project["adapter"]["type"] != "claude":
+            if project["adapter"]["type"] not in ("claude", "workbuddy"):
                 (self.state / (uid(p["message_id"]) + ".receipt")).write_bytes(receipt)
         if decision.startswith("blocked") and detail == "project_or_sender_unregistered":
             # Block notifications have their own durable idempotency key. A later binding can resume delivery.
@@ -1330,7 +1416,7 @@ class Bus:
                        ", ".join(sorted(RESERVED)) + ". "
                        "Allowed result kinds: done, answer, blocked. Use this JSON shape: " +
                        json.dumps(example))
-        if mode == "claude":
+        if mode in ("claude", "workbuddy"):
             prompt += ("\nReturn ONLY a single JSON object matching the schema (no prose outside JSON). "
                        "Use kind 'done' when a task completes, 'answer' when answering a question, "
                        "and 'blocked' before any protected effect. " + instruction)
@@ -1358,6 +1444,8 @@ class Bus:
             args, data = deepseek_argv(a), prompt.encode("utf-8")
         elif mode == "claude":
             args, data = claude_argv(a, self.file.parent), prompt.encode("utf-8")
+        elif mode == "workbuddy":
+            args, data = workbuddy_argv(a, self.file.parent), prompt.encode("utf-8")
         elif mode == "codex":
             exe = a["executable"]
             if a["mode"] == "exec":
@@ -1378,19 +1466,26 @@ class Bus:
         env = os.environ.copy()
         if mode == "deepseek-harness":
             env["ELECTRON_RUN_AS_NODE"] = "1"
-        for key in (self.cfg["transport"].get("token_env", "HUB_TOKEN"), "HUB_TOKEN",
-                    "ANTIGRAVITY_CSRF_TOKEN", "AGENT_BUS_INVITE_PROOF"):
-            env.pop(key, None)
+        private_env = {"hub_token", "antigravity_csrf_token", "agent_bus_invite_proof"}
+        token_name = self.cfg["transport"].get("token_env")
+        if isinstance(token_name, str):
+            private_env.add(token_name.casefold())
+        env = {key:value for key, value in env.items() if key.casefold() not in private_env}
         result = subprocess.run(args, input=data if data is not None else b"", cwd=cwd, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
                                 timeout=a.get("timeout_seconds", 300))
         if result.stderr:
-            (self.state / (mid + ".stderr")).write_bytes(result.stderr)
-        if mode == "claude":
+            if mode == "workbuddy":
+                maintenance.atomic(self.state / (mid + ".stderr"), result.stderr, private=True)
+            else:
+                (self.state / (mid + ".stderr")).write_bytes(result.stderr)
+        if mode in ("claude", "workbuddy"):
             maintenance.atomic(self.state / (mid + ".receipt"), result.stdout, private=True)
         require(result.returncode == 0, f"Adapter exited {result.returncode}; inspect delivery outcome")
         if mode == "claude":
             self.forward_result(row, parse_claude_result(result.stdout))
+        elif mode == "workbuddy":
+            self.forward_result(row, parse_workbuddy_result(result.stdout))
         elif mode in ("command", "deepseek-harness") or mode == "codex" and a["mode"] == "exec":
             try:
                 reply = json.loads(result.stdout.decode("utf-8"), object_pairs_hook=distinct_fields)
@@ -1477,6 +1572,7 @@ class Bus:
                 prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?", (p["message_id"],)).fetchone()
                 require(prior is None or prior[0] == fingerprint, "Envelope identity collision")
                 if prior != (fingerprint, "delivered"):
+                    require(decision != "station-upgrade", "Complete the approved upgrade before archive")
                     require(decision != "match-project", "Resolve the project before acknowledging handoff")
                     require((decision, detail) != ("blocked", "project_or_sender_unregistered"), "Project awaiting authorized handoff")
                     require((decision, detail) != ("blocked", "protected_effect"), "Dispatch the protected-effect block before archive")
@@ -1572,6 +1668,8 @@ def probe_cli(name, pin, token_env):
     if pin.get("executable"):
         exe = Path(pin["executable"])
         valid_name = claude_binary_name(exe) if name == "claude" else exe.name.casefold() == basename.casefold()
+        if name == "workbuddy":
+            valid_name = workbuddy_binary_name(exe)
         if (not valid_name or not native_file(exe)
                 or disk_digest(exe) != pin.get("sha256") or not pin.get("help_sha256")):
             return "unavailable", "本地原生 CLI 身份或帮助校验资料不匹配。", None
@@ -1583,15 +1681,19 @@ def probe_cli(name, pin, token_env):
                     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
                     "CODEX_HOME", "DSH_HOME", "CODEBUDDY_CONFIG_DIR", "KIMI_CODE_HOME", "CLAUDE_CONFIG_DIR"):
             env[key] = closed
-        for key in list(env):
-            if key.casefold() == token_env.casefold():
-                del env[key]
+        timeout = 5 if name == "workbuddy" else 3
         try:
-            result = subprocess.run([str(exe), "--help"], shell=False, timeout=3, cwd=exe.parent,
-                                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL)
+            with (tempfile.TemporaryDirectory() if name == "workbuddy" else nullcontext()) as scratch:
+                if scratch:
+                    env.update(TEMP=scratch, TMP=scratch, TMPDIR=scratch)
+                for key in list(env):
+                    if key.casefold() == token_env.casefold():
+                        del env[key]
+                result = subprocess.run([str(exe), "--help"], shell=False, timeout=timeout, cwd=exe.parent,
+                                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
-            return "broken", "公开帮助在三秒内未完成。", None
+            return "broken", f"公开帮助超过 {timeout} 秒。", None
         except OSError:
             return "broken", "原生帮助入口无法启动。", None
         if result.returncode or not result.stdout or claim.sha(result.stdout) != pin["help_sha256"]:
@@ -1660,7 +1762,7 @@ def project_acceptance(bus, name, alias, exe, pin, report):
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             return
         binary = Path(argv[0])
-    elif name == mode and mode in ("codex", "deepseek-harness", "claude") and exe == Path(adapter["executable"]):
+    elif name == mode and mode in ("codex", "deepseek-harness", "claude", "workbuddy") and exe == Path(adapter["executable"]):
         if mode == "codex":
             if adapter.get("mode") == "queue":
                 uid(adapter["thread"])
@@ -1668,6 +1770,8 @@ def project_acceptance(bus, name, alias, exe, pin, report):
                 return
         elif mode == "claude":
             claude_argv(adapter, bus.file.parent)
+        elif mode == "workbuddy":
+            workbuddy_argv(adapter, bus.file.parent)
         else:
             deepseek_argv(adapter)
         binary = exe
@@ -1920,6 +2024,7 @@ def main(a):
         if isinstance(bus.transport, HttpHub):
             bus.transport.poll(channel(bus.me), 1)
         return {"identity": bus.me, "role": bus.role, "coordinator_id": bus.coordinator,
+                "allow_coordinator_skill_upgrade": bus.allow_coordinator_skill_upgrade,
                 "allow_worker_to_worker_task": bus.allow_worker_tasks, "roster": bus.roster,
                 "projects": list(bus.cfg["projects"]), "transport": health}
     if a.cmd == "send":
