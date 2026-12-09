@@ -953,14 +953,18 @@ class Bus:
             require(isinstance(origin_chat, str) and 0 < len(origin_chat) <= 256 and origin_chat.strip()
                     and origin_chat.isprintable(), "Invalid local origin chat identifier")
         require(not (parent and rework), "Choose a reply or a rework task")
+        row = self.lookup(parent or rework) if parent or rework else None
+        prev = check(row["payload"]) if row is not None else None
         if project is None:
-            project = check(self.lookup(parent or rework)["payload"])["project"] if parent or rework else GENERAL_PROJECT
+            project = prev["project"] if prev is not None else GENERAL_PROJECT
         require(kind == "blocked" or (reason == "project_blocked" and safety_effect is None),
                 "Block details require kind blocked")
         require(not retry or (kind == "blocked" and parent) or rework, "Confirmed retry needs a linked report or rework")
         if kind == "blocked":
             require(not rework, "Blocked cannot be rework")
             return self.report_block(to, project, operation, body, artifact, parent, message_id, reason, safety_effect, retry, origin_chat)
+        if to is None and prev is not None:
+            to = prev["from"]
         require(to in self.peers and to != self.me, "Unknown recipient or self delivery")
         thread, hop, maximum = str(uuid.uuid4()), 0, self.maximum
         extra = {}
@@ -968,8 +972,6 @@ class Bus:
             require(kind == "task" and self.role == "coordinator", "Only the coordinator issues rework")
             parent = rework
         if parent:
-            row = self.lookup(parent)
-            prev = check(row["payload"])
             require(prev["to"] == self.me and prev["from"] == to and prev["project"] == project,
                     "Reply must return to the registered sender in the same project")
             if rework:
@@ -1787,7 +1789,7 @@ def cli():
     peer.add_argument("--project", action="append", help="Remote project alias for outbound addressing")
     peer.add_argument("--allow-new-projects", action=argparse.BooleanOptionalAction)
     send = sub.add_parser("send")
-    send.add_argument("--to", help="Recipient; derived locally for worker blocked reports")
+    send.add_argument("--to", help="Recipient (defaults to the original sender for replies and rework, or the configured route for blocked reports)")
     send.add_argument("--project", help="Defaults to the parent project or _general")
     body = send.add_mutually_exclusive_group(required=True)
     body.add_argument("--body", action=BodySource, help="Text, or - for exact UTF-8 stdin")

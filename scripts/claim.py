@@ -382,7 +382,8 @@ MATCH_GUIDE = ("结合原信项目名和正文，唯一明确匹配才用 dispat
                "仅在任务明确要求新建项目且本机授权时用 dispatch ID --create-project。"
                "有歧义、候选未列全或没有匹配时，park ID，关联回复 blocked，提供可共享的候选别名，再立即 watch --interval 5。")
 HEADED_GUIDE = (MATCH_GUIDE + "Mailroom（传达室）负责分拣和转交，业务交给 Executor（执行会话）。先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
-                "复用或创建该目录的项目聊天，通过宿主跨聊天转交来信 ID 和本机登记的操作。"
+                "新任务（hop == 0）或本机无该 thread_id 的转交记录时，必须在该目录新建独立项目聊天，禁止复用处理其他任务或文章的旧聊天。"
+                "仅同线程返工或追问优先复用该线程原承接会话，原会话不可用时新建。通过宿主跨聊天转交来信 ID 和本机登记的操作。"
                 "看门铁律：阻塞 watch --interval 5，收到信后尝试派发。项目接单后 ack ID --handoff-receipt RECEIPT；暂时无法转交则 park ID --reason 原因。对有资格回复且未到 hop 上限的原信，关联上报 blocked，Worker 默认送负责人。处理完同批后立即重新阻塞 watch --interval 5。"
                 "awaiting-handoff 时先核对此前投递，防止重复开聊。")
 
@@ -396,6 +397,14 @@ def standby_guide(config, skill_root, *, created=False, harness=None):
                  "经操作员确认后，在 Claude 会话外用 OS daemon 单独守信。")
         return dict(state="guidance_only", recommended_title=None, watch_argv=watch, launch_prompt=guide,
                     original_chat=guide + SCOPE_GUIDE)
+    if harness == "workbuddy":
+        guide = ("WorkBuddy Desktop 在 Windows 实测仅可改会话名，缺少程序化建聊、置顶与跨聊天投递。"
+                 "单次终端调用默认 120 秒、上限 600 秒，后台退出无法可靠唤醒已结束的聊天。"
+                 "桌面适合发信或在当前聊天手动 poll。人工承接 _general 时运行 dispatch ID，完成后关联回报 done，"
+                 "再用 ack ID --handoff-receipt <CHAT_LABEL> 记录实际承接聊天并归档。"
+                 "如需无人值守，单独登录 @tencent-ai/codebuddy-code 原生 CLI，验收本机项目适配器后，经确认启用 OS daemon。")
+        return dict(state="guidance_only", recommended_title=None, watch_argv=[], launch_prompt=guide,
+                    original_chat=INBOX_USAGE + "\n\n" + guide + SCOPE_GUIDE)
     if harness == "deepseek-harness":
         guidance = ("DeepSeek Harness 0.2.1.0 缺少退出唤醒、跨会话派活和程序化建聊置顶。"
                     "禁止用作常驻带头 Inbox；循环 job_output 每约 10 分钟唤醒模型并消耗 token。"

@@ -241,7 +241,10 @@ class WorkspaceTests(Fixture):
                     self.assertFalse(expected.parent.exists())
                 self.b.deliver(rid)
                 self.assertTrue(expected.is_dir())
-                self.b.ack([rid], "project accepted")
+                done = self.b.send(None, None, "done", op, "Completed in this chat", parent=rid)["id"]
+                reply, = self.a.poll(reply_to=rid)["items"]
+                self.assertEqual((reply["id"], reply["payload"]["project"]), (done, "_general"))
+                self.assertEqual(self.b.ack([rid], "project accepted")["acked"], 1)
             self.assertFalse((code / "_general").exists())
         parent = self.task()
         done = self.b.send(self.a.me, None, "done", "review", "finished", parent=parent)["id"]
@@ -1203,6 +1206,21 @@ class ProtocolTests(Fixture):
         self.assertEqual(row["payload"]["thread_id"], self.b.lookup(rid)["payload"]["thread_id"])
         self.assertEqual(self.a.deliver(child, dry=True)["decision"], "manual")
 
+    def test_cli_linked_send_derives_recipient_from_local_receipt(self):
+        for incoming, reply in (("task", "done"), ("question", "answer")):
+            with self.subTest(reply=reply):
+                rid = self.task(kind=incoming)
+                cmd = ("send", "--reply-to", rid, "--kind", reply, "--operation", "review", "--body", "Finished")
+                self.assertNotEqual(run_cli(self.a.file, *cmd).returncode, 0)  # Self-delivery.
+                self.assertNotEqual(run_cli(self.b.file, *cmd, "--to", "human").returncode, 0)
+                result = run_cli(self.b.file, *cmd)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                row, = self.a.poll(reply_to=rid)["items"]
+                self.assertEqual(row["id"], json.loads(result.stdout)["id"])
+                p = row["payload"]
+                self.assertEqual((p["to"], p["project"], p["thread_id"], p["kind"], p["hop"]),
+                                 (self.a.me, "example", self.a.lookup(rid)["payload"]["thread_id"], reply, 1))
+
     def test_terminal_messages_never_reply(self):
         for kind in sorted(bus.TERMINAL):
             with self.subTest(kind=kind):
@@ -1493,6 +1511,29 @@ class RoleTests(Fixture):
         self.a.maximum = 2
         with self.assertRaises(ValueError):
             self.a.send("reviewer", "example", "task", "review", "Again", rework=done)
+
+    def test_cli_rework_defaults_to_original_worker(self):
+        task = self.receive(self.a)
+        done = self.b.send(None, None, "done", "review", "Completed", parent=task)["id"]
+        self.a.poll()
+        result = run_cli(self.a.file, "send", "--kind", "task", "--rework-of", done,
+                         "--operation", "review", "--body", "Review appendix")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row, = self.b.poll(reply_to=done)["items"]
+        p = row["payload"]
+        self.assertEqual((p["to"], p["project"], p["hop"], p["rework_of"], p["thread_id"]),
+                         (self.b.me, "example", 2, self.a.lookup(done)["payload"]["message_id"],
+                          self.a.lookup(task)["payload"]["thread_id"]))
+
+    def test_cli_linked_blocked_keeps_coordinator_route(self):
+        rid = self.receive(self.c, kind="question")
+        result = run_cli(self.b.file, "send", "--kind", "blocked", "--reply-to", rid,
+                         "--operation", "review", "--body", "Need a decision")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row, = self.notices(self.a, rid)
+        self.assertEqual(row["payload"]["feedback"]["origin_sender"], self.c.me)
+        self.assertEqual(self.notices(self.c, rid), [])
+        self.assertEqual(self.notices(self.h, rid), [])
 
     def test_partial_block_recovers_committed_post_without_duplicate(self):
         rid = self.receive(self.a)
@@ -2036,18 +2077,18 @@ class AdapterTests(Fixture):
 AUDITED = {
     "scripts/dashboard.py": "89c91b85748fc510257162f02e811a9cd97594288bd21e31d7ec7086ed2a87a7",
     "assets/dashboard.html": "8a7f4e675105e12348066ff28cf97fbd2745566ba1523a44d980047f55ae7238",
-    "SKILL.md": "86e43b5a914ea2832c1eadf14e63b3ec5d4aa65a569b9343f13533218d78ba85",
+    "SKILL.md": "addd000508102e91ec87d707e0338107046ce5c30ec82381ca7cfcacd3fc4240",
     "assets/config.example.json": "f1e722679915ff7e29751493fb8fdcdd68fde323ce5c2377a15125e20fe8f257",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
-    "references/protocol.md": "69e0953450c39828a91d81e09d6b387251cc2e4ac38ebfa4f924ca55e9db26ce",
-    "references/harness-adapters.md": "bcdcd7b984729f74b5ad35d81e24d1694c65fef2bbce0a4b06d44ad2a91e2221",
-    "scripts/bus.py": "fbdf2c406f0b15ef739aaad7e1a896a8bfe9e2336693493537bd098790d49426",
+    "references/protocol.md": "be7737f6f72d42c1477f18a8ee5c0d10f79181c6a182b8a06634363b55906dc3",
+    "references/harness-adapters.md": "2ec48631f7228d14cb78281ae73cbb66125730a3964d4c5014b816962f7e3f0b",
+    "scripts/bus.py": "d8d90c2a09326a1f7c61baa25f3a15472c6e6b8ecb88f76a6b33338fdf56a09c",
     "scripts/transports.py": "823d209cca462973af306a9066ddc370a864e1c4460fcd4ef78269c656cc7abf",
-    "scripts/claim.py": "4cff633145449038b8efcf37fba2055e1f358fe99510a6baac427f10dc04dc33",
+    "scripts/claim.py": "aa4fd39743935c868c0fa4687246be2682c58741eec277630c7f650fd2c58c42",
     "scripts/enrollment.py": "813be54d0d54d27c0ac84e4f8acc89377013beb723800a860089f383a59ccabc",
-    "scripts/maintenance.py": "8a1ec94b996c8ea0de1783176fa64690aae7c89b8665e2376ccae1fad0584f73"
+    "scripts/maintenance.py": "57b220da7da8a33c4b304576920c62727d9b833150163049647348551f69f688"
 }
-SELF_SEAL = "4e5838d603234c41814876aaea3f37e8e93f342ae7b9d497c5da25a1b721e3a6"
+SELF_SEAL = "28a36ef74866aafcd25ec3fd2319a13c4456e8adcffc8cfb8af722cd8f3e7a10"
 
 
 def fingerprint(path, is_self=False):
@@ -3211,6 +3252,10 @@ class DashboardTests(Fixture):
 
 
 class MaintenanceTests(Fixture):
+    def test_v45_r2_release_upgrade(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V45_R2_ZIP", "e57ac076a306a7be6b2aea160934e71ddbfe2f6acefa4a18a3c86b07f3fc8270",
+                            "8cdc2118631ee6c03235589e5f6393fc2d69e6ae3f210f8a950eab3fbe3cf4d1", claim.FILES)
+
     def test_v45_release_upgrade(self):
         self.verify_upgrade("AGENT_BUS_TEST_V45_ZIP", "710b9f0d7af42c49260d4bc4381d5f3ffbb3b2841f835afbc8cc16cb047c973b",
                             "2799a5230cfb749c28294bf899e2e66fae48c6f6da0005749dc7c5b3afe240b4", claim.FILES)
@@ -3726,9 +3771,20 @@ class InboxPinTests(unittest.TestCase):
         self.assertNotIn(self.csrf,applied.stdout+applied.stderr+json.dumps(body))
         self.assertFalse((config.parent/"state").exists())
 
+    def test_workbuddy_manual_profile_and_thread_scoped_handoff(self):
+        with patch("bus.Bus", side_effect=AssertionError), patch("bus.http_json", side_effect=AssertionError):
+            for apply in (False, True):
+                result = bus.inbox_activate(argparse.Namespace(config=self.cfg, harness="workbuddy", apply=apply))
+                self.assertEqual((result["state"], result["watch_argv"]), ("guidance_only", []))
+                for text in ("120 秒", "600 秒", "手动 poll", "OS daemon", "ack ID --handoff-receipt"):
+                    self.assertIn(text, result["launch_prompt"])
+                    self.assertIn(text, result["original_chat"])
+        for text in ("hop == 0", "thread_id", "新建独立项目聊天", "禁止复用", "仅同线程返工或追问", "原会话不可用时新建"):
+            self.assertIn(text, claim.HEADED_GUIDE)
+
     def test_other_guis_only_offer_copyable_visible_watch(self):
         with patch("bus.Bus", side_effect=AssertionError), patch("bus.http_json", side_effect=AssertionError):
-            for name in ("codex","deepseek-harness","workbuddy","kimi","zcode","generic"):
+            for name in ("codex","deepseek-harness","kimi","zcode","generic"):
                 for apply in (False,True):
                     result = bus.inbox_activate(argparse.Namespace(config=self.cfg,harness=name,apply=apply))
                     self.assertEqual(result["state"],"guidance_only")

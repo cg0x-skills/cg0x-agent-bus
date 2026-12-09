@@ -31,7 +31,9 @@ macOS 或 Linux 上可将 `python` 换成 `python3`。也可让支持技能的�
 
 安装收尾运行 `workspace suggest` 查看本机候选目录。在 `workspace scope` 中选择允许访问的根目录、发件人和操作，先加 `--dry-run` 查看，再用 `--apply` 保存。新作用域默认提供只读评审 `review` 和常规开发 `implement`；已有授权保留原设置。只需要评审时显式选 `--operation review`。在已授权的 `implement` 范围内可重构仓内代码、精简文档、清理当前任务自建临时目录。不可逆删除用户或生产数据、删除外部素材、越界写入、修改凭据及公开外发需暂停并向项目操作员报 `blocked`。[工作区权限](references/protocol.md)
 
-精确命中本机项目时，Inbox 直接转交。项目名有出入时，`dispatch ID --dry-run` 会列出授权根目录下的候选。结合项目名和正文能确定唯一目标时，用 `dispatch ID --target-project ALIAS` 转投已有工程；仍有歧义时暂存，并向负责人回报可共享的候选别名。只有任务明确要求新建且本机允许时，才用 `dispatch ID --create-project` 建目录。项目聊天回执省略 `--project` 即可继承原信项目。
+精确命中本机项目时，Inbox 直接转交。项目名有出入时，`dispatch ID --dry-run` 会列出授权根目录下的候选。结合项目名和正文能确定唯一目标时，用 `dispatch ID --target-project ALIAS` 转投已有工程；仍有歧义时暂存，并向负责人回报可共享的候选别名。只有任务明确要求新建且本机允许时，才用 `dispatch ID --create-project` 建目录。新任务或本机账本缺少同线程转交记录时，Inbox 必须在目标工程新建独立项目聊天。同线程的返工或追问优先复用原承接聊天，原聊天不可用时再新建。
+
+在项目聊天执行 `send --reply-to 原任务ID --kind done --body "已完成"`，可省略 `--project` 和 `--to`。Bus 从本机原信继承项目并回给原发件人。`--rework-of` 也支持继承收件人。`blocked` 默认发给负责人。
 
 ## 暂存与通用任务
 
@@ -81,7 +83,7 @@ Antigravity 的监听异常时，先用 `inbox heal --harness antigravity` 预�
 
 | 宿主参数 | 已核对的能力与安装入口 |
 | --- | --- |
-| `workbuddy` | 已查 Windows 桌面版附带的 CLI 缺少依赖。可单独安装腾讯 CodeBuddy Code，再验收无头派单。[安装与登录](https://cloud.tencent.com/document/product/1831/137000) |
+| `workbuddy` | Windows WorkBuddy Desktop 5.x 实测支持会话改名，缺少程序化建聊、置顶及跨聊天投递。终端默认 120 秒、上限 600 秒，后台退出无法可靠唤醒已结束的聊天。桌面端可发信或手动 `poll`。需要常驻时可单独安装并登录 CodeBuddy Code CLI，验收适配器后接入 OS `daemon`。[安装与登录](https://cloud.tencent.com/document/product/1831/137000) |
 | `deepseek-harness` | 桌面版 0.2.1.0 按需手动 `poll`。循环 `job_output` 约每 10 分钟会唤醒模型，不能用作常驻 Inbox。配好 `DEEPSEEK_API_KEY` 并验收适配器后，可使用 OS 后台 `daemon`。[官方安装](https://github.com/deepseek-ai/deepseek-harness) |
 | `zcode` | 已核实桌面技能导入。独立无头接口尚待确认，使用 Inbox 人工转交。[桌面安装](https://zcode.z.ai/en/docs/install) |
 | `kimi` | 已查 Kimi Work 的工具用于幻灯片和群聊。独立的 Kimi Code CLI 提供非交互提示词和流式输出，需单独配置项目桥接。[CLI 安装](https://www.kimi.com/en/help/kimi-code/preparation) |
