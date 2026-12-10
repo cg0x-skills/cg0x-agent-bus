@@ -2296,20 +2296,20 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "SKILL.md": "f514a5fe7a7c6fff0589f35ad5911adafb649127b540d69f5aff29fee3f2d40b",
+    "SKILL.md": "811df0679f06fe0f658a7bd7472e812757467a1d0feaf041360fbc61ec785a07",
     "assets/config.example.json": "4d99b58c76791e39f2e780bcf67867c336d199e438ae900ab5ff3b086c490307",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
     "assets/dashboard.html": "8a7f4e675105e12348066ff28cf97fbd2745566ba1523a44d980047f55ae7238",
     "references/harness-adapters.md": "67b080e9940562bd1c568cd4e9f60090d478f5281e20cd6399398cebfe82c5c9",
-    "references/protocol.md": "3a81bd413ea8e96054ad8cea86c811bda3d7b10f0bb20a79e0dfcc324e5a2118",
+    "references/protocol.md": "eb26d4c937711f5d690ee873fe3da3246dc1c979cff1689e142cfb75d86ab185",
     "scripts/bus.py": "c8f604d383bfa84beab15eb047e6b1d45fb7c52f5a20f7faa69d089ed4e5995f",
-    "scripts/claim.py": "0e0705d11cc10ac86118526fbb5900b167708edb9a33354dda864da66913ba35",
+    "scripts/claim.py": "baf0128953a2a43360bb9766ea9e9f187fbe64205bbb5b9399d57dc6a9fbeb89",
     "scripts/dashboard.py": "89c91b85748fc510257162f02e811a9cd97594288bd21e31d7ec7086ed2a87a7",
-    "scripts/enrollment.py": "004bf74c0e0fddf0700c0a97574f516fef48708c776b7da89cb1fe297ad4dadc",
-    "scripts/maintenance.py": "1c1d1cb3ec2b21a1a7ee94ab11ed0b4894c0d5f2b41b29d7aec7917e60bf7a1b",
+    "scripts/enrollment.py": "6857adf42c75ef61a1b3a4e4f99babdea16589ccaf3f62b5030673fb14105ed8",
+    "scripts/maintenance.py": "bfd45d543a0a634ff76a5be42c477273d9371df11b29ec9412da906704a5944f",
     "scripts/transports.py": "823d209cca462973af306a9066ddc370a864e1c4460fcd4ef78269c656cc7abf"
 }
-SELF_SEAL = "11c5ae4826f266e9403e25bf4db98f3c64a1dde4f5038d71cb6e5cb035e86367"
+SELF_SEAL = "4adee30ba8f1d1b74f7df0a077369104a61317783783fcc6854b39804330cfa4"
 
 
 def fingerprint(path, is_self=False):
@@ -2800,6 +2800,92 @@ $claimArgs = $request.argv
         duplicate = self.a.transport.post(row["channel"], row["payload"], row["reply_to"])
         with self.assertRaises(ValueError):
             enrollment.register(self.a, dict(row, id=duplicate["id"]), True)
+
+    def test_blind_enrollment_default_signed_upgrade_and_opt_out(self):
+        self.assertIn("bb4ceb75892d354c96f746509ebc6b32f80661586487c5ae8e693bc27dfe57bf", maintenance.PREVIOUS_TREES)
+        project = self.root / "project"
+        project.mkdir()
+        self.base["projects"]["example"]["workspace"] = str(project)
+        with self.service(self.token) as url, patch.dict(os.environ, HUB_TOKEN=self.token):
+            self.base["transport"] = {"type": "http-hub", "url": url}
+            self.base["enrollment"]["auto_approve"] = True
+            self.a = self.configure("planner")
+            inv, argv, helper = self.invite(auto_approve=True, expected_agent="new-worker", confirm_roster_write=True)
+            root = self.root / "auto-worker"
+            root.mkdir()
+            cfg = root / "worker.json"
+            installed = root / "skills/cg0x-agent-bus"
+            worker_argv = [*argv, "--agent-id", "new-worker", "--worker-config", str(cfg), "--install-root", str(root / "skills")]
+            def run_helper(params):
+                return subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-", *params], input=helper,
+                                      capture_output=True, encoding="utf-8", cwd=root, timeout=45)
+            preview = self.receipt(run_helper(worker_argv))
+            self.assertTrue(preview["coordinator_auto_upgrade"])
+            self.assertEqual(preview["coordinator_upgrade_mode"], "signed-coordinator")
+            worker_key = root / "upgrade-key-new-worker.key"
+            self.assertEqual(Path(preview["upgrade_key_file"]), worker_key)
+            self.assertFalse(preview["upgrade_key_exists"])
+            self.assertTrue(preview["planned_config"]["allow_coordinator_skill_upgrade"])
+            self.assertEqual(preview["planned_config"]["coordinator_skill_upgrade_mode"], "signed-coordinator")
+            self.assertEqual(preview["planned_config"]["coordinator_upgrade_key_file"], "upgrade-key-new-worker.key")
+            self.assertEqual(Path(preview["planned_config"]["coordinator_upgrade_install_dir"]), installed)
+            with ThreadPoolExecutor(1) as pool:
+                master = pool.submit(run_cli, self.a.file, "enroll", "wait", "--code", inv["code"], "--timeout", "30", "--interval", "1", timeout=45)
+                joined = self.receipt(run_helper([*worker_argv, "--apply", "--wait-seconds", "30"]))
+                accepted = self.receipt(master.result())
+            self.assertEqual((joined["state"], accepted["state"]), ("connected", "connected"))
+            master_key = self.a.file.parent / "upgrade-keys/new-worker.key"
+            self.assertTrue(worker_key.is_file() and master_key.is_file())
+            self.assertEqual(transports.read_token(worker_key), transports.read_token(master_key))
+            self.assertNotIn(transports.read_token(worker_key), (self.token, os.environ["AGENT_BUS_INVITE_PROOF"]))
+            doc = self.receipt(run_cli(cfg, "doctor"))
+            self.assertTrue(doc["allow_coordinator_skill_upgrade"])
+            self.assertEqual(doc["coordinator_skill_upgrade_mode"], "signed-coordinator")
+            members = enrollment.audited_files()
+            raw = enrollment.pack(members)
+            (installed / "SKILL.md").write_bytes(b"v4.8-baseline")
+            artifact = str(uuid.uuid4())
+            signed_proc = run_cli(self.a.file, "upgrade-sign", "--worker", "new-worker", "--artifact-ref", artifact,
+                                  "--sha256", claim.sha(raw))
+            signed_body = self.receipt(signed_proc)
+            rid = bus.Bus(self.a.file).send("new-worker", "_general", "task", "skill-upgrade",
+                                            json.dumps(signed_body), artifact=artifact)["id"]
+            relay = installed.parent / "cg0x-agent-relay/scripts/relay.py"
+            relay.parent.mkdir(parents=True)
+            relay.write_text("# isolated paired relay fixture", encoding="utf-8")
+            def pull(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(raw)
+                return subprocess.CompletedProcess(cmd, 0, transports.encode(
+                    dict(id=artifact, kind="skill", size=len(raw), sha256=claim.sha(raw))), b"")
+            worker = bus.Bus(cfg)
+            worker.poll()
+            with patch.object(maintenance, "ROOT", installed), patch.object(maintenance.subprocess, "run", side_effect=pull):
+                self.assertEqual(worker.deliver(rid)["decision"], "artifact-staged")
+                done = worker.deliver(rid)
+                self.assertEqual((done["decision"], done["delivered"]), ("station-upgrade", True))
+            self.assertEqual(maintenance.tree(installed), members)
+            worker.ack([rid])
+            opt_inv, opt_argv, opt_helper = self.invite(no_auto_upgrade=True)
+            self.assertIn("--no-auto-upgrade", opt_argv)
+            opt_root = self.root / "opt-worker"
+            opt_root.mkdir()
+            opt_cfg = opt_root / "worker.json"
+            opt_args = [*opt_argv, "--agent-id", "opt-worker", "--worker-config", str(opt_cfg),
+                        "--install-root", str(opt_root / "skills")]
+            opt_view = self.receipt(subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-", *opt_args],
+                                                   input=opt_helper, capture_output=True, encoding="utf-8", cwd=opt_root, timeout=45))
+            self.assertFalse(opt_view["coordinator_auto_upgrade"])
+            self.assertEqual(opt_view["coordinator_upgrade_mode"], "per-order-grant")
+            self.assertIsNone(opt_view["upgrade_key_file"])
+            self.receipt(subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-", *opt_args, "--apply"],
+                                      input=opt_helper, capture_output=True, encoding="utf-8", cwd=opt_root, timeout=45))
+            self.assertFalse((opt_root / "upgrade-key-opt-worker.key").exists())
+            row, = enrollment.inbox(self.a, opt_inv["code"])
+            self.assertEqual(enrollment.register(self.a, row, True)["state"], "awaiting_worker_ping_receipt")
+            self.assertFalse((self.a.file.parent / "upgrade-keys/opt-worker.key").exists())
+            opt_doc = self.receipt(run_cli(opt_cfg, "doctor"))
+            self.assertFalse(opt_doc["allow_coordinator_skill_upgrade"])
+            self.assertEqual(opt_doc["coordinator_skill_upgrade_mode"], "per-order-grant")
 
     def test_zip_inventory_and_external_sources(self):
         data = enrollment.audited_files()

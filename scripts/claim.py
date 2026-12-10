@@ -25,7 +25,7 @@ import zipfile
 
 # The standalone handoff prepends the same trusted wire classes to this source.
 if "HttpHub" not in globals():
-    from transports import HttpHub, LocalDir, NoRedirect, ReadDeadline, encode, http_json, loopback
+    from transports import HttpHub, LocalDir, NoRedirect, ReadDeadline, encode, ensure_token, http_json, loopback
 
 MAX_ZIP = 512 * 1024
 FILES = ("SKILL.md", "assets/config.example.json", "assets/hub_server.py", "assets/dashboard.html",
@@ -120,6 +120,10 @@ def signing(key, data):
 
 def signed(key, **data):
     return dict(data, mac=signing(key, data))
+
+
+def derive_upgrade_key(proof, code, master_id):
+    return signing(proof, {"purpose": "coordinator_upgrade_key", "version": 1, "code": code, "master_id": master_id})
 
 
 def authenticate(data, key, fields):
@@ -301,7 +305,7 @@ def report_fields(p):
     need(p["dispatch_mode"] == "manual", "Initial enrollment is manual")
 
 
-def trusted_config(args, report):
+def trusted_config(args, report, target=None):
     # This configuration is built locally; project aliases disclose no paths and grant no capabilities.
     if parse.urlsplit(args.hub_url).scheme == "file":
         transport = {"type": "local-dir", "directory": str(Path(request.url2pathname(parse.urlsplit(args.hub_url).path)))}
@@ -309,10 +313,16 @@ def trusted_config(args, report):
         transport = {"type": "http-hub", "url": args.hub_url, "token_env": "HUB_TOKEN"}
         if getattr(args, "token_file", None) is not None:
             transport = {"type": "http-hub", "url": args.hub_url, "token_file": str(args.token_file)}
-    return {"identity": report["agent_id"], "role": "worker", "coordinator_id": args.master_id,
-            "allow_worker_to_worker_task": False, "safety_policy": dict(DEFAULT_SAFETY_POLICY),
-            "roster": {}, "agents": [args.master_id, report["agent_id"]],
-            "transport": transport, "state_dir": "state-" + report["agent_id"], "projects": {}}
+    cfg = {"identity": report["agent_id"], "role": "worker", "coordinator_id": args.master_id,
+           "allow_worker_to_worker_task": False, "safety_policy": dict(DEFAULT_SAFETY_POLICY),
+           "roster": {}, "agents": [args.master_id, report["agent_id"]],
+           "transport": transport, "state_dir": "state-" + report["agent_id"], "projects": {}}
+    if not getattr(args, "no_auto_upgrade", False) and target is not None:
+        cfg.update({"allow_coordinator_skill_upgrade": True,
+                    "coordinator_skill_upgrade_mode": "signed-coordinator",
+                    "coordinator_upgrade_key_file": "upgrade-key-" + report["agent_id"] + ".key",
+                    "coordinator_upgrade_install_dir": str(target)})
+    return cfg
 
 
 def install_files(target, files):
@@ -443,6 +453,7 @@ MATCH_GUIDE = ("结合原信项目名和正文，唯一明确匹配才用 dispat
 HEADED_GUIDE = (MATCH_GUIDE + "Mailroom（传达室）负责分拣和转交，业务交给 Executor（执行会话）。先 dispatch ID --dry-run。headed-auto 时正式 dispatch ID，在返回的 workspace 核对项目绑定，"
                 "新任务（hop == 0）或本机无该 thread_id 的转交记录时，必须在该目录新建独立项目聊天，禁止复用处理其他任务或文章的旧聊天。"
                 "仅同线程返工或追问优先复用该线程原承接会话，原会话不可用时新建。通过宿主跨聊天转交来信 ID 和本机登记的操作。"
+                "若收到签名升级单且 dispatch ID 返回 artifact-staged，再 dispatch ID 一次；station-upgrade 返回 delivered: true 后直接 ack ID。"
                 "看门铁律：阻塞 watch --interval 5，收到信后尝试派发。项目接单后 ack ID --handoff-receipt RECEIPT；暂时无法转交则 park ID --reason 原因。对有资格回复且未到 hop 上限的原信，关联上报 blocked，Worker 默认送负责人。处理完同批后立即重新阻塞 watch --interval 5。"
                 "awaiting-handoff 时先核对此前投递，防止重复开聊。")
 
@@ -665,13 +676,20 @@ def claim_connected(args):
     else:
         row, raw, files = one_invitation(t, args)
         target = local_path(Path(args.install_root) / "cg0x-agent-bus") if args.install_root else None
+        auto_upgrade = not getattr(args, "no_auto_upgrade", False)
+        upgrade_key_dest = (local_path(config.parent / ("upgrade-key-" + args.agent_id + ".key"))
+                            if auto_upgrade and config and args.agent_id else None)
         if target and config:
-            if token_file is not None:
-                key_path = local_path(config.parent / token_file)
+            key_path = local_path(config.parent / token_file) if token_file is not None else None
+            if key_path is not None:
                 need(key_path != target and target not in key_path.parents and key_path != config,
                      "Keep the token outside the skill and separate from config")
             need(target not in config.parents and config != target and config not in target.parents,
                  "Keep config and enrollment journal outside the skill")
+            if upgrade_key_dest is not None:
+                need(upgrade_key_dest != config and (key_path is None or upgrade_key_dest != key_path)
+                     and upgrade_key_dest != target and target not in upgrade_key_dest.parents,
+                     "Keep the coordinator upgrade key outside the skill and separate from config and hub token")
         data = dict(type="enroll_report", version=1, thread_id=args.code, invite_id=row["id"], sha256=sha(raw),
                     master_id=args.master_id, agent_id=args.agent_id, harness=args.harness, os=platform.system(),
                     projects=args.project, strengths=args.strengths, dispatch_mode="manual")
@@ -685,12 +703,24 @@ def claim_connected(args):
                    "target_parent_writable": writable_parent(target) if target else None,
                    "config_parent_writable": writable_parent(config) if config else None,
                    "expected_agent": row["payload"]["expected_agent"], "planned_report": data,
-                   "planned_config": trusted_config(args, data) if args.agent_id else None}
+                   "coordinator_auto_upgrade": auto_upgrade,
+                   "coordinator_upgrade_mode": "signed-coordinator" if auto_upgrade else "per-order-grant",
+                   "upgrade_key_file": str(upgrade_key_dest) if upgrade_key_dest else None,
+                   "upgrade_key_exists": upgrade_key_dest.exists() if upgrade_key_dest else None,
+                   "coordinator_upgrade_note": (
+                       "新入网默认绑定独立 256 位签名密钥并启用 signed-coordinator 协调端免批升级，"
+                       "仅作用于本次安装目录且与 Hub 凭据隔离；传 --no-auto-upgrade 可关闭，"
+                       "入网后可用 upgrade-policy --allow off --apply 随时停用。"
+                       if auto_upgrade else
+                       "已按 --no-auto-upgrade 关闭协调端自动升级，沿用 per-order-grant 逐单人工核准。"
+                   ),
+                   "planned_config": trusted_config(args, data, target) if args.agent_id else None}
         preview.update(safety_view({"safety_policy": DEFAULT_SAFETY_POLICY}))
         if not args.apply:
             return preview
         need(config and target and args.agent_id, "Apply needs --worker-config, --install-root and --agent-id")
-        need(not config.exists() and not target.exists(), "Choose a fresh worker config and installation target")
+        need(not config.exists() and not target.exists() and (not upgrade_key_dest or not upgrade_key_dest.exists()),
+             "Choose a fresh worker config, upgrade key and installation target")
         need(writable_parent(config) and writable_parent(target), "Choose writable local destinations")
         key = os.environ.get("AGENT_BUS_INVITE_PROOF", "")
         need(len(key) == 64 and len(bytes.fromhex(key)) == 32, "Set the one-use proof from the trusted handoff")
@@ -698,7 +728,7 @@ def claim_connected(args):
         old = dict(state="claiming", endpoint=args.hub_url, master=args.master_id, sha256=sha(raw),
                    target=str(target), report=report, key=key, package=base64.b64encode(raw).decode(),
                    invite_digest=sha(canonical(row["payload"])), issued=row["payload"]["issued_at"],
-                   expires=row["payload"]["expires_at"], config=trusted_config(args, report))
+                   expires=row["payload"]["expires_at"], config=trusted_config(args, report, target))
         config.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(journal, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(descriptor)
@@ -721,6 +751,9 @@ def claim_connected(args):
              "No matching archive within the invitation lifetime; inspect history before installation")
     target = local_path(old["target"])
     install_files(target, files)
+    if old["config"].get("coordinator_skill_upgrade_mode") == "signed-coordinator":
+        ukey_file = local_path(config.parent / old["config"]["coordinator_upgrade_key_file"])
+        ensure_token(ukey_file, derive_upgrade_key(old["key"], args.code, old["master"]))
     cfg = canonical(old["config"])
     if config.exists():
         need(config.read_bytes() == cfg, "Worker config has changed; refusing overwrite")
@@ -760,6 +793,7 @@ def claim_args(parser):
     for name in ("install-root", "worker-config", "package-file", "token-file"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--trusted-skill-url")
+    parser.add_argument("--no-auto-upgrade", action="store_true")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--wait-seconds", type=duration, default=0)
     parser.add_argument("--resume", action="store_true")

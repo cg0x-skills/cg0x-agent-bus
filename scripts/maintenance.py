@@ -31,6 +31,7 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "bb4ceb75892d354c96f746509ebc6b32f80661586487c5ae8e693bc27dfe57bf",
     "9858396eb8f65155058a2f209a45f03ea32a846cc2c1e2e6ba8114cd358a9c7d",
     "9a8efe436324f4481cc98c827757354e1f955b5b43e98ac7bdc0d1e4766b0c30",
     "e57ac076a306a7be6b2aea160934e71ddbfe2f6acefa4a18a3c86b07f3fc8270",
@@ -561,7 +562,8 @@ def sign_upgrade(bus, a):
          "Choose a canonical Relay ID and the exact ZIP SHA-256")
     need(1 <= a.expires_in <= 86400, "Lifetime must be between one second and one day")
     now = int(time.time())
-    return claim.signed(upgrade_key(bus, bus.cfg, a.key_file), type="upgrade_attestation", version=1,
+    key_file = a.key_file or ("upgrade-keys/" + a.worker + ".key")
+    return claim.signed(upgrade_key(bus, bus.cfg, key_file), type="upgrade_attestation", version=1,
                         coordinator_id=bus.me, worker_id=a.worker, artifact_ref=a.artifact_ref,
                         sha256=a.sha256, issued_at=now, expires_at=now+a.expires_in, nonce=uuid.uuid4().hex)
 
@@ -598,7 +600,7 @@ def signed_grant(bus, row, fingerprint):
     if not archive.exists():
         binding = bus.cfg.get("projects", {}).get("_general")
         if binding is None:
-            mode = bus.cfg.get("workspace_scope", {}).get("dispatch", "manual")
+            mode = bus.cfg.get("workspace_scope", {}).get("dispatch", "headed-auto")
         else:
             mode = binding.get("adapter", {}).get("type", "manual") if binding.get("workspace_trusted") is True else "manual"
         script = ROOT.parent / "cg0x-agent-relay" / "scripts" / "relay.py"
@@ -1059,7 +1061,8 @@ def commands(sub):
     for parser in (setter, upgrade):
         confirm_args(parser)
     sign = sub.add_parser("upgrade-sign")
-    for option in ("key-file", "worker", "artifact-ref", "sha256"):
+    sign.add_argument("--key-file")
+    for option in ("worker", "artifact-ref", "sha256"):
         sign.add_argument("--" + option, required=True)
     sign.add_argument("--expires-in", type=int, default=3600)
     workspace = sub.add_parser("workspace").add_subparsers(dest="action", required=True)

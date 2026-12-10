@@ -4,7 +4,7 @@
 
 轻量、异步、本地优先的多宿主 AI Agent 任务总线
 
-![Version](https://img.shields.io/badge/version-v4.8-blue?style=flat-square)
+![Version](https://img.shields.io/badge/version-v4.9-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-2ea44f?style=flat-square)
 [![License](https://img.shields.io/badge/license-Apache--2.0-orange?style=flat-square)](LICENSE)
@@ -29,7 +29,7 @@
 请通过 Agent Bus 为 <worker_id> 生成一条一次性入网邀请，并等待对方接通。
 ```
 
-**3. 接入工作节点**：把第 2 步生成的邀请原文发给工作端 Agent，按提示确认安装与可接单目录，双方显示 `connected` 即连通。
+**3. 接入工作节点**：把第 2 步生成的邀请原文发给工作端 Agent，按提示确认安装与可接单目录，双方显示 `connected` 即连通（新节点默认生成一机一密签名升级密钥，支持 `--no-auto-upgrade` 关闭）。
 
 **4. 日常派单**：置顶 `📮 Agent Bus Inbox` 只守信不讨论业务；在普通或项目聊天里用自然语言派单即可，例如：
 
@@ -85,4 +85,4 @@
 - 信封协议、跨机入网与升级：[references/protocol.md](references/protocol.md)
 - 宿主 CLI 绑定与权限：[references/harness-adapters.md](references/harness-adapters.md)
 - 离线单元测试：[tests/test_bus.py](tests/test_bus.py)
-- 开源协议：[Apache License 2.0](LICENSE)（`v4.8 阶段性封板原型`，欢迎自由演化）
+- 开源协议：[Apache License 2.0](LICENSE)（`v4.9`，欢迎自由演化）
