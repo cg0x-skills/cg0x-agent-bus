@@ -6,6 +6,7 @@ import ctypes
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.metadata
 import importlib.machinery
@@ -74,21 +75,23 @@ sys.exit(subprocess.call(sys.argv[2:]))
 class Fixture(unittest.TestCase):
     def assert_usage_notice(self, text):
         warning = "**重要提醒：永远不要在置顶的 📮 Agent Bus Inbox 中下达项目指令或展开业务讨论。"
-        template = "请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。"
+        template = "请通过 Agent Bus 让 <agent_id> 核对一下 <项目别名> 的文档，完成后回复我。"
         start = text.index(warning)
         example = text.index(template, start)
         self.assertIn("改名", text[start:example])
         self.assertIn("影响指令同步与自动监听。**", text[start:example])
         self.assertIn("其他日常或项目聊天", text[start:example])
-        self.assertIn("--reply-to <来信传输ID>", text[example:])
-        self.assertIn("高风险先暂停", text[example:])
-        self.assertIn("blocked 默认送负责人", text[example:])
+        self.assertIn("Worker Node", text[example:])
+        self.assertIn("done", text[example:])
+        self.assertIn("blocked", text[example:])
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.base = json.loads(bus.EXAMPLE.read_text(encoding="utf-8"))
+        # Exercise installed configurations from before explicit safety policies.
+        self.base.pop("safety_policy")
         self.base["transport"] = {"type": "local-dir", "directory": "mail"}
         self.a, self.b = self.configure("planner"), self.configure("reviewer")
         self.token = secrets.token_urlsafe()
@@ -574,11 +577,11 @@ class WorkspaceTests(Fixture):
             maintenance.workspace_root(link)
 
     def test_host_waiting_and_ssh_handoff(self):
-        for name in ("codex","antigravity","workbuddy","deepseek-harness","zcode","kimi","generic","manual"):
+        for name in ("codex","antigravity","grokbot","workbuddy","deepseek-harness","zcode","kimi","generic","manual"):
             guide = claim.standby_guide(self.b.file, ROOT, harness=name)
-            expected = {"codex":"yield_time_ms","antigravity":"退出通知唤醒"}.get(name,"手动 poll")
+            expected = {"codex":"yield_time_ms","antigravity":"退出通知唤醒","grokbot":"Webhook Routine"}.get(name,"手动 poll")
             self.assertIn(expected,guide["launch_prompt"])
-            self.assertIn("workspace suggest",guide["original_chat"])
+            self.assertIn("下一步",guide["original_chat"])
         prompt = enrollment.handoff("http://localhost:56000","code","id","pin","master","proof",{"mode":"embedded"},
                                     enrollment.audited_files()).partition("~~~python")[0]
         self.assertIn("--ssh-host",prompt)
@@ -2293,20 +2296,20 @@ class AdapterTests(Fixture):
 
 # Exact paths and reviewed byte digests. Update only after reading every changed file.
 AUDITED = {
-    "SKILL.md": "e260df20c2b4fb7d42bac67629b8fb22de04f391b7afd44c8f5e511795cb0bbf",
-    "assets/config.example.json": "378411d8704689abfb6cca0f24bc6f8a36449746777782a82ab3d29c6b41d014",
+    "SKILL.md": "f514a5fe7a7c6fff0589f35ad5911adafb649127b540d69f5aff29fee3f2d40b",
+    "assets/config.example.json": "4d99b58c76791e39f2e780bcf67867c336d199e438ae900ab5ff3b086c490307",
     "assets/hub_server.py": "88db55e1edb5888fbc62309776c618d97d1e43f4d4bd5a69c91093703d8834e9",
     "assets/dashboard.html": "8a7f4e675105e12348066ff28cf97fbd2745566ba1523a44d980047f55ae7238",
-    "references/harness-adapters.md": "2c3e95d14e578283046cdcfd052c5dce16fc2594c32082d1670d3ccd30fda3eb",
-    "references/protocol.md": "54ca21e0ae085cb7f3bae0953d08471383c935b407f12d5fb41174143ce40cc1",
-    "scripts/bus.py": "331ba9549743b6ab76ced03722139fe77e5a603b9d92f3a95b8907ca9bb64200",
-    "scripts/claim.py": "aa4fd39743935c868c0fa4687246be2682c58741eec277630c7f650fd2c58c42",
+    "references/harness-adapters.md": "67b080e9940562bd1c568cd4e9f60090d478f5281e20cd6399398cebfe82c5c9",
+    "references/protocol.md": "3a81bd413ea8e96054ad8cea86c811bda3d7b10f0bb20a79e0dfcc324e5a2118",
+    "scripts/bus.py": "c8f604d383bfa84beab15eb047e6b1d45fb7c52f5a20f7faa69d089ed4e5995f",
+    "scripts/claim.py": "0e0705d11cc10ac86118526fbb5900b167708edb9a33354dda864da66913ba35",
     "scripts/dashboard.py": "89c91b85748fc510257162f02e811a9cd97594288bd21e31d7ec7086ed2a87a7",
-    "scripts/enrollment.py": "e97874efa5153934e410ae53895e545a7a653c9eb282ea861a6c7770ae404b70",
-    "scripts/maintenance.py": "6449a580c01316ae3512bb78480f1ef38543d4a15e97438e175078d744d1e6a3",
+    "scripts/enrollment.py": "004bf74c0e0fddf0700c0a97574f516fef48708c776b7da89cb1fe297ad4dadc",
+    "scripts/maintenance.py": "1c1d1cb3ec2b21a1a7ee94ab11ed0b4894c0d5f2b41b29d7aec7917e60bf7a1b",
     "scripts/transports.py": "823d209cca462973af306a9066ddc370a864e1c4460fcd4ef78269c656cc7abf"
 }
-SELF_SEAL = "17405b1a61bc20b56cdfb8ef02993ba41fe22bc98459f1a90e29f879d1ce155a"
+SELF_SEAL = "11c5ae4826f266e9403e25bf4db98f3c64a1dde4f5038d71cb6e5cb035e86367"
 
 
 def fingerprint(path, is_self=False):
@@ -2477,13 +2480,13 @@ class EnrollmentTests(Fixture):
         instructions = inv["prompt"].partition("~~~python")[0]
         self.assert_usage_notice(instructions)
         for phrase in ("等待审批", "connected", "enroll check", "原聊天", "置顶", "📮 Agent Bus Inbox",
-                       "watch", "启动句", "daemon", "归档", "侧边栏不再可见"):
+                       "standby.launch_prompt", "启动句", "daemon", "侧边栏"):
             self.assertIn(phrase, instructions)
         guide = claim.standby_guide(self.a.file, ROOT)
         self.assertEqual(guide["state"],"guidance_only")
         self.assertIn("明确确认",guide["launch_prompt"])
         self.assertIn(json.dumps(guide["watch_argv"], ensure_ascii=False), guide["launch_prompt"])
-        for phrase in ("已给出","随时可改","登记项目","下一步","停止 watch","唯一后台监听","侧边栏将不再显示"):
+        for phrase in ("|\n\n跨目录清单：", "已给出", "随时可改", "工程根目录", "下一步", "OS daemon", "归档", "侧边栏不再显示"):
             self.assertIn(phrase,guide["original_chat"])
         self.assertLessEqual(len((ROOT/"SKILL.md").read_bytes().splitlines()),100)
         doc = (ROOT/"references/harness-adapters.md").read_text("utf-8")
@@ -3470,6 +3473,272 @@ class DashboardTests(Fixture):
 
 
 class MaintenanceTests(Fixture):
+    def test_v47_release_and_explicit_policy_migration(self):
+        self.verify_upgrade("AGENT_BUS_TEST_V47_ZIP", "9858396eb8f65155058a2f209a45f03ea32a846cc2c1e2e6ba8114cd358a9c7d",
+                            "1cb15e1978e7e2ca87fe97805ebfda83eb36bf326a9a62e0b7c23f6513215d90", claim.FILES)
+        installed = self.root / "skills/cg0x-agent-bus/scripts/bus.py"
+        def policy(*args):
+            cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(installed if installed.exists() else ROOT/"scripts/bus.py"),
+                   "--config", str(self.b.file), "safety", *args]
+            return json.loads(subprocess.check_output(cmd))
+        before = self.b.file.read_bytes()
+        self.assertEqual(policy("show")["safety_policy"], claim.LEGACY_SAFETY_POLICY)
+        self.assertEqual(policy("set", "--preset", "recommended")["state"], "preview")
+        self.assertEqual(self.b.file.read_bytes(), before)
+        changed = policy("set", "--preset", "recommended", "--apply")
+        self.assertEqual(Path(changed["backup"]).read_bytes(), before)
+        self.assertEqual(changed["safety_policy"], claim.DEFAULT_SAFETY_POLICY)
+        self.assertEqual(policy("set", "--preset", "recommended", "--apply")["state"], "unchanged")
+
+    def test_project_policy_and_invalid_overrides(self):
+        def run(*args):
+            p = run_cli(self.b.file, "safety", *args)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+        result = run("set", "--project", "example", "--preset", "recommended", "--confirm", "git-push",
+                     "--add-outside-root", str(self.root), "--apply")
+        self.assertEqual(result["outside_workspace_roots"], [str(self.root)])
+        self.assertEqual(result["safety_policy"]["git-push"], "confirm")
+        self.assertEqual(run("show")["safety_policy"], claim.LEGACY_SAFETY_POLICY)
+        self.assertEqual(run("show", "--project", "example")["safety_policy"], result["safety_policy"])
+        for args in (("--allow", "funds", "--confirm", "funds"), ("--add-outside-root", "../unbound"),
+                     ("--remove-outside-root", "relative"), ("--reset-project",)):
+            self.assertNotEqual(run_cli(self.b.file, "safety", "set", *args, "--apply").returncode, 0)
+        self.assertEqual(run("set", "--project", "example", "--reset-project", "--apply")["safety_policy"],
+                         claim.LEGACY_SAFETY_POLICY)
+        for malformed in (None, {"typo": "allow"}, {"git-push": True}, {"outside_workspace_roots": "relative"}):
+            with self.assertRaises(ValueError):
+                claim.effective_policy({"safety_policy":malformed})
+
+    def test_signed_upgrade_binding_and_replay(self):
+        artifact = str(uuid.uuid4())
+        target = self.root / "install/cg0x-agent-bus"
+        project = self.root / "project"
+        project.mkdir()
+        self.base["projects"]["example"]["workspace"] = str(project)
+        self.a, self.b = self.configure("planner"), self.configure("reviewer")
+        members = enrollment.audited_files()
+        old = dict(members, **{"SKILL.md": b"old version"})
+        for name, data in old.items():
+            file = target/name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        raw = enrollment.pack(members)
+        key = self.root / "worker-upgrade.key"
+        with patch.object(maintenance, "ROOT", target):
+            args = argparse.Namespace(cmd="upgrade-policy", mode="signed-coordinator", allow="on",
+                    key_file=str(key), install_dir=str(target), generate_key=True, apply=False)
+            self.assertTrue(maintenance.policy_command(self.b, args)["generate_key"])
+            self.assertFalse(key.exists())
+            args.apply = True
+            maintenance.policy_command(self.b, args)
+            self.b = bus.Bus(self.b.file)
+            opts = argparse.Namespace(worker=self.b.me, artifact_ref=artifact, sha256=claim.sha(raw),
+                                      key_file=str(key), expires_in=3600)
+            signed = maintenance.sign_upgrade(self.a, opts)
+            rid = self.task(project="_general", operation="skill-upgrade", artifact=artifact,
+                            body="```json\n"+json.dumps(signed)+"\n```")
+            row = self.b.lookup(rid)
+            for body in (json.dumps(signed)+json.dumps(signed), json.dumps(signed)[:-1] + ', "version":1}',
+                         json.dumps(dict(signed, sha256="0"*64)), json.dumps(dict(signed, mac="0"*64))):
+                self.assertEqual(self.b.route(dict(row, payload=dict(row["payload"], body=body)))[0], "manual")
+            unsigned = dict(signed)
+            del unsigned["mac"]
+            for changes in (dict(worker_id=self.a.me), dict(coordinator_id=self.b.me),
+                            dict(artifact_ref=str(uuid.uuid4())), dict(expires_at=int(time.time())-1),
+                            dict(expires_at=int(time.time())+90000), dict(issued_at=int(time.time())+60)):
+                invalid = claim.signed(transports.read_token(key), **dict(unsigned, **changes))
+                self.assertEqual(self.b.route(dict(row, payload=dict(row["payload"], body=json.dumps(invalid))))[0], "manual")
+            missing = self.b.deliver(rid)
+            self.assertEqual((missing["decision"], missing["expected_sha256"]), ("awaiting-artifact", claim.sha(raw)))
+            archive = Path(missing["destination"])
+            archive.parent.mkdir()
+            archive.write_bytes(raw+b"changed")
+            self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "manual")
+            archive.unlink()
+            binding = dict(workspace=str(project), workspace_trusted=True, senders=[self.a.me],
+                           operations={}, adapter={"type":"headed-auto"})
+            cfg = self.b.bound_config()
+            cfg["projects"]["_general"] = binding
+            self.b.file.write_bytes(transports.encode(cfg))
+            self.b = bus.Bus(self.b.file)
+            relay = target.parent/"cg0x-agent-relay/scripts/relay.py"
+            relay.parent.mkdir(parents=True)
+            relay.write_text("# isolated paired client fixture", encoding="utf8")
+            def pull(argv, **kwargs):
+                self.assertEqual(argv[5:-1], [str(relay), "pull", artifact])
+                Path(argv[-1]).write_bytes(raw)
+                receipt = dict(id=artifact, kind="skill", size=len(raw), sha256=claim.sha(raw))
+                return subprocess.CompletedProcess(argv, 0, transports.encode(receipt), b"")
+            with patch.object(maintenance.subprocess, "run", side_effect=pull) as paired:
+                self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "awaiting-artifact")
+                paired.assert_not_called()
+                self.assertEqual(self.b.deliver(rid)["decision"], "artifact-staged")
+                self.assertEqual(paired.call_count, 1)
+            self.assertEqual(archive.read_bytes(), raw)
+            self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "station-upgrade")
+            self.assertEqual(maintenance.tree(target), old)
+            with patch.object(maintenance, "ROOT", project):
+                self.assertEqual(self.b.route(row)[0], "manual")
+            saved = key.read_bytes()
+            key.write_bytes(secrets.token_hex(32).encode())
+            self.assertEqual(self.b.route(row)[0], "manual")
+            key.write_bytes(saved)
+            self.assertTrue(self.b.deliver(rid)["delivered"])
+            self.assertEqual(maintenance.tree(target), members)
+            replay = self.task(project="_general", operation="skill-upgrade", artifact=artifact, body=json.dumps(signed))
+            self.assertEqual(self.b.deliver(replay)["decision"], "manual")
+            with closing(self.b.connect()) as db:
+                self.assertGreater(db.execute("SELECT applied_at FROM upgrade_nonces WHERE nonce=?", (signed["nonce"],)).fetchone()[0], 0)
+            key.unlink()
+            self.assertEqual(self.b.route(row)[0], "manual")
+            revoked = run_cli(self.b.file, "upgrade-policy", "--allow", "off", "--apply")
+            self.assertEqual(revoked.returncode, 0, revoked.stderr)
+            self.assertFalse(json.loads(self.b.file.read_bytes())["allow_coordinator_skill_upgrade"])
+
+    def test_upgrade_key_is_independent_and_private(self):
+        self.base["projects"]["example"]["workspace"] = str(self.root/"project")
+        self.b = self.configure("reviewer")
+        hub = self.root/"hub.token"
+        secret = transports.ensure_token(hub)
+        copy = self.root/"upgrade.key"
+        transports.ensure_token(copy, secret)
+        for key in (hub, copy, self.root/"project"/"key", "../other"):
+            with self.assertRaises(ValueError):
+                maintenance.upgrade_key(self.b, self.b.cfg, str(key))
+        link = self.root/"hardlink"
+        os.link(copy, link)
+        with self.assertRaises(ValueError):
+            maintenance.upgrade_key(self.b, self.b.cfg, str(link))
+
+    def test_permission_table_for_each_host(self):
+        cfg = self.root / "new.json"
+        result = run_cli(cfg, "init")
+        self.assertEqual(json.loads(result.stdout)["safety_policy"], claim.DEFAULT_SAFETY_POLICY)
+        for host in ("codex", "antigravity", "grokbot", None, "claude", "codex-cli", "codebuddy", "headless", "daemon",
+                     "workbuddy", "deepseek-harness"):
+            text = claim.standby_guide(cfg, ROOT, harness=host)["original_chat"]
+            self.assertEqual(claim.PINNED_INBOX_WARNING in text, host in ("codex", "antigravity", "grokbot", None))
+            self.assertIn("|\n\n跨目录清单：", text)
+            self.assertIn(claim.DISPATCH_USAGE, text)
+            for effect in bus.RESERVED:
+                self.assertIn(effect, text)
+
+    def test_watch_wake_webhook_sends_metadata_and_dedups(self):
+        received = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                received.append((dict(self.headers), raw))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"success":true}')
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        wh = self.root / "wake.json"
+        wh.write_text(json.dumps({
+            "webhook_url": f"http://127.0.0.1:{server.server_port}/wake",
+            "auth_token": "secret-tok-123",
+            "header_name": "X-Custom-Wake",
+            "header_value": "val-xyz",
+        }), encoding="utf-8")
+        rid = self.task(operation="review", body="SECRET_BODY_DO_NOT_LEAK")
+        result = run_cli(self.b.file, "watch", "--interval", "0.1", "--wake-webhook-file", str(wh), "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload_out = json.loads(result.stdout)
+        self.assertEqual((payload_out["wake"]["ok"], payload_out["wake"]["status"], payload_out["items"][0]["id"]),
+                         (True, 200, rid))
+        self.assertEqual(len(received), 1)
+        hdrs, raw = received[0]
+        body = json.loads(raw.decode("utf-8"))
+        self.assertEqual((body["wake"], body["agent"], body["pending_count"]), (True, "reviewer", 1))
+        self.assertNotIn(b"SECRET_BODY_DO_NOT_LEAK", raw)
+        self.assertEqual(hdrs.get("Authorization"), "Bearer secret-tok-123")
+        expected_sig = "sha256=" + hmac.new(b"secret-tok-123", raw, hashlib.sha256).hexdigest()
+        self.assertEqual(hdrs.get("X-Hub-Signature-256"), expected_sig)
+        self.assertEqual(hdrs.get("X-Custom-Wake"), "val-xyz")
+        # Continuous watch deduplicates unchanged pending items and exits cleanly on watcher error/timeout
+        calls = {"n": 0}
+        def fake_sleep(_):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                self.task(operation="review", body="SECOND_SECRET")
+            elif calls["n"] >= 4:
+                raise RuntimeError("stop_loop")
+        args = argparse.Namespace(cmd="watch", limit=50, reply_to=None, include_parked=False,
+                                  wake_webhook_file=wh, once=False, interval=0.05)
+        with patch.object(bus.time, "sleep", side_effect=fake_sleep), self.assertRaisesRegex(RuntimeError, "stop_loop"):
+            bus.receive(self.b, args)
+        self.assertEqual(len(received), 3)  # +1 for first existing rid in new loop, +1 for new SECOND_SECRET only
+
+    def test_effect_requires_registered_project_action_and_exact_target(self):
+        self.base["safety_policy"] = dict(claim.DEFAULT_SAFETY_POLICY)
+        project = self.base["projects"]["example"]
+        project.update(workspace=str(self.root), workspace_trusted=True, adapter={"type":"headed-auto"})
+        target = str(self.root/"permitted"/"output")
+        operation = dict(effect="outside-workspace", kinds=["task"], target=target, instruction="Write the approved output.")
+        project["operations"]["write-output"] = operation
+        project["safety_policy"] = {"outside_workspace_roots":[str(self.root/"permitted")]}
+        self.b = self.configure("reviewer")
+        rid = self.task(operation="write-output", body=json.dumps({"target":target}))
+        row = self.b.lookup(rid)
+        self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "headed-auto")
+        for changes in (dict(body=json.dumps({"target":str(self.root)})), dict(operation="outside-workspace"),
+                        dict(body=json.dumps({"target":target, "extra":"change"})), dict(kind="question")):
+            self.assertEqual(self.b.route(dict(row, payload=dict(row["payload"], **changes)))[0], "blocked")
+        project["safety_policy"]["outside_workspace_roots"] = [str(self.root/"other")]
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.route(row), ("blocked","protected_effect"))
+        project["safety_policy"]["outside_workspace_roots"] = []
+        del operation["target"]
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.deliver(rid, dry=True)["decision"], "headed-auto")
+        project["operations"]["push-approved"] = dict(effect="git-push", kinds=["task"], target="approved-ref",
+                                                       instruction="Push only the locally approved commit and reference.")
+        self.b = self.configure("reviewer")
+        req = self.task(operation="push-approved", body=json.dumps({"target":"approved-ref"}))
+        self.assertIn("approved-ref", self.b.deliver(req, dry=True)["instruction"])
+        project["workspace_trusted"] = False
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.deliver(req, dry=True)["reason"], "workspace_untrusted")
+        project["workspace_trusted"] = True
+        project["safety_policy"]["git-push"] = "confirm"
+        self.b = self.configure("reviewer")
+        self.assertEqual(self.b.deliver(req, dry=True)["reason"], "protected_effect")
+
+    def test_allowed_safety_policy_applies_to_routine_and_legacy_implement(self):
+        policy = dict(claim.DEFAULT_SAFETY_POLICY, outside_workspace_roots=[str(self.root / "shared")])
+        instruction = maintenance.operation_instruction("implement", policy)
+        self.assertIn("Locally pre-authorized", instruction)
+        self.assertIn("git-push, outside-workspace, external-send", instruction)
+        self.assertIn("Restrict outside-workspace writes to:", instruction)
+        self.assertIn("Stop and report blocked before: delete-data, credentials, funds.", instruction)
+        self.assertNotIn("Do not perform these effects under routine implement", instruction)
+        self.base["safety_policy"] = dict(claim.DEFAULT_SAFETY_POLICY)
+        project = self.base["projects"]["example"]
+        project.update(workspace=str(self.root), workspace_trusted=True, adapter={"type": "headed-auto"})
+        project["operations"]["implement"] = {
+            "effect": "routine", "kinds": ["task"],
+            "instruction": "Implement approved routine code, migration script, isolated test, documentation, and paired private Agent Relay artifact changes within this authorized workspace. Always pause and send blocked before any git-push, delete-data, external-send, credentials, funds, or outside-workspace action.",
+        }
+        self.b = self.configure("reviewer")
+        rid = self.task(operation="implement", body="Commit and git push after syncing shared files.")
+        delivered = self.b.deliver(rid, dry=True)
+        self.assertEqual(delivered["decision"], "headed-auto")
+        self.assertIn("Locally pre-authorized", delivered["instruction"])
+        self.assertNotIn("Always pause and send blocked before any git-push", delivered["instruction"])
+        project["operations"]["implement"]["instruction"] = "Keep strict team coding standards."
+        self.b = self.configure("reviewer")
+        custom = self.b.deliver(self.task(operation="implement", body="Apply refactor"), dry=True)
+        self.assertIn("Effective station safety_policy takes precedence:", custom["instruction"])
+        self.assertIn("Keep strict team coding standards.", custom["instruction"])
+
     def test_v46_release_upgrade(self):
         self.verify_upgrade("AGENT_BUS_TEST_V46_ZIP", "9a8efe436324f4481cc98c827757354e1f955b5b43e98ac7bdc0d1e4766b0c30",
                             "347584e57088103dfdc912956ff9f21fbc7ee3780a154ee64451b3552dc2bcc0", claim.FILES)
@@ -4073,10 +4342,10 @@ class HarnessCheckTests(Fixture):
                     self.assertEqual((report["mode"], report["mode_label"]), ("watch-manual", "守信半自动模式"))
                     self.assertEqual(report["harness"], name)
                     self.assertTrue(report["requires_human_confirmation"])
-                    self.assertEqual(report["official_cli"], name not in ("generic", "zcode"))
+                    self.assertEqual(report["official_cli"], name not in ("generic", "zcode", "grokbot"))
                     self.assertTrue(all(s.startswith("https://") for s in report["official_docs"]))
                     self.assertTrue(report["install_guidance"])
-                    self.assertEqual(report["cli_status"], "unavailable" if name in ("generic", "zcode") else "missing")
+                    self.assertEqual(report["cli_status"], "unavailable" if name in ("generic", "zcode", "grokbot") else "missing")
             run.assert_not_called()
             http.assert_not_called()
         result = run_cli(cfg, "harness-check", "--harness", "zcode")

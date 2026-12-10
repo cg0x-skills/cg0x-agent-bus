@@ -4,6 +4,15 @@
   "coordinator_id": "planner",
   "allow_worker_to_worker_task": false,
   "allow_coordinator_skill_upgrade": false,
+  "coordinator_skill_upgrade_mode": "per-order-grant",
+  "safety_policy": {
+    "git-push": "allow",
+    "outside-workspace": "allow",
+    "external-send": "allow",
+    "delete-data": "confirm",
+    "credentials": "confirm",
+    "funds": "confirm"
+  },
   "enrollment": {"auto_approve": false},
   "_harness_guide": "references/harness-adapters.md#workbuddy-deepseek-harness-zcode-and-kimi",
   "roster": {

@@ -3,11 +3,13 @@ import argparse
 from contextlib import closing, contextmanager, ExitStack
 import ctypes
 import hashlib
+import hmac
 import json
 import math
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,6 +31,7 @@ BASE_TREE = "cd3d3ddecc34315ca5f24523c7d96b14894d394e645c6a89eade818e96ab35a1"
 
 
 PREVIOUS_TREES = {
+    "9858396eb8f65155058a2f209a45f03ea32a846cc2c1e2e6ba8114cd358a9c7d",
     "9a8efe436324f4481cc98c827757354e1f955b5b43e98ac7bdc0d1e4766b0c30",
     "e57ac076a306a7be6b2aea160934e71ddbfe2f6acefa4a18a3c86b07f3fc8270",
     "710b9f0d7af42c49260d4bc4381d5f3ffbb3b2841f835afbc8cc16cb047c973b",
@@ -51,6 +54,7 @@ PREVIOUS_TREES = {
     "81220815f52deda5fc7353b526b80da62a61b0a4bf41ff8af34930240515b2d7",
     "4a8c5f4bf015e0c4645c72cafb3e9af0a9697870ed5dcb08cb60f9585b452798",
     "d4b0dca2f0e5a36667d01a41e0c4c7fa9c9b246801e960c885509daa51140de2",
+    "0daa67316f3ee2c5afdb3028a53f22791b1aca85eb2aac035fe47ff442d7c152",
 }
 
 
@@ -252,20 +256,61 @@ def workspace_suggest():
             "prompt": f"选一个存放项目的根目录，后续任务会自动落到里面的对应工程；不选也没关系，我会在 {spare} 建个默认工作区兜底。"}
 
 
-def operation_instruction(name):
+def authorized_action(project, payload, op, effects, policy):
+    """Use only a locally registered action and target. The envelope selects neither instructions nor arguments."""
+    target = op.get("target")
+    instruction = op.get("instruction")
+    if (not isinstance(target, str) or not target.strip() or not target.isprintable()
+            or not isinstance(instruction, str) or not instruction.strip() or payload["kind"] != "task"
+            or payload.get("artifact_ref") or project != payload["project"]):
+        return None
+    from bus import distinct_fields
+    try:
+        request = json.loads(payload["body"], object_pairs_hook=distinct_fields)
+        if request != {"target": target}:
+            return None
+        if "outside-workspace" in effects:
+            raw = Path(target)
+            need(raw.is_absolute() and ".." not in raw.parts, "Expected an absolute local target")
+            destination = safe_local(raw)
+            need(not destination.is_file() or destination.stat().st_nlink == 1, "Use an unlinked target file")
+            roots = [safe_local(p) for p in policy.get("outside_workspace_roots", [])]
+            need(not roots or any(r == destination or r in destination.parents for r in roots),
+                 "Target outside permitted directories")
+    except (ValueError, OSError, RecursionError):
+        return None
+    return (instruction + "\nLocally authorized operation: " + payload["operation"] +
+            ". Exact target: " + json.dumps(target, ensure_ascii=False) +
+            ". Perform only this registered action. Additional changes require the operator's explicit instructions.")
+
+
+def operation_instruction(name, policy=None):
     if name == "skill-upgrade":
         return ("Request project operator confirmation. Independently authenticate the coordinator and the exact "
                 "envelope, artifact reference and audited ZIP digest. Only the locally approved running skill "
                 "installation and its normal upgrade backup are in scope. Preserve station configuration, "
                 "credentials and listeners. Other protected effects require separate authorization.")
     if name == "implement":
+        policy = claim.LEGACY_SAFETY_POLICY if policy is None else policy
+        opened = [k for k in claim.EFFECT_LABELS if policy[k] == "allow"]
+        confirm = [k for k in claim.EFFECT_LABELS if policy[k] == "confirm"]
+        limits = (" Locally pre-authorized under this station's safety_policy (no blocked pause needed when part of the task): " +
+                  ", ".join(opened) + ".") if opened else ""
+        if "outside-workspace" in opened and policy.get("outside_workspace_roots"):
+            limits += " Restrict outside-workspace writes to: " + json.dumps(policy["outside_workspace_roots"], ensure_ascii=False) + "."
+        if confirm:
+            limits += " Stop and report blocked before: " + ", ".join(confirm) + "."
+        else:
+            limits += " All six safety effects are locally pre-authorized under safety_policy; still protect unrelated edits, data and host boundaries."
         return ("Implement approved routine code changes, refactoring, migration scripts, isolated tests, "
                 "documentation and paired private Agent Relay delivery within the authorized workspace. "
                 "This includes refactoring Git-tracked code, rewriting or shortening Markdown (including DECISION.MD), "
                 "and cleaning temporary directories created by this task within its grant. Preserve unrelated edits and data. "
                 "Use delete-data for irreversible deletion of user data, production databases or external assets/files, "
                 "or unversioned deletion outside the authorized workspace. "
-                "Stop and report blocked before git-push, delete-data, external-send, credentials, funds or outside-workspace.")
+                "Versioned local edits, replacement with recoverable upgrade backups, non-destructive DB writes and "
+                "incremental migrations are routine. Follow the station safety_policy below; protect unrelated edits, "
+                "data and host boundaries." + limits)
     return "Perform read-only analysis, review and verification in the authorized workspace."
 
 
@@ -464,6 +509,134 @@ def tree(path):
                      "Installation contains unreviewed files; preserve them outside the skill")
                 data[name] = plain(child).read_bytes()
     return data
+
+
+def upgrade_key_path(bus, cfg, raw):
+    need(isinstance(raw, str) and raw and ".." not in Path(raw).parts, "Choose a private local upgrade key")
+    path = plain(bus.file.parent / raw)
+    transport = cfg["transport"]
+    forbidden = [bus.file, bus.file.parent / "hub.token"]
+    if transport.get("token_file"):
+        forbidden.append(bus.file.parent / transport["token_file"])
+    need(all(path != p.resolve() for p in forbidden), "Use a key dedicated to coordinator upgrades")
+    roots = [bus.file.parent / p["workspace"] for p in cfg["projects"].values()]
+    roots.extend(Path(p) for p in cfg.get("workspace_scope", {}).get("roots", []))
+    roots.extend([ROOT, bus.file.parent / "upgrade-artifacts", bus.state])
+    need(all(root.resolve() != path and root.resolve() not in path.parents for root in roots),
+         "Keep the signing key outside project, skill, ledger and staging directories")
+    return path
+
+
+def upgrade_key(bus, cfg, raw):
+    key = read_token(upgrade_key_path(bus, cfg, raw))
+    need(lower_hex(key, 64), "Use a dedicated 256-bit hex signing key")
+    transport = cfg["transport"]
+    peer_keys = {bus.file.parent / "hub.token"}
+    if transport.get("token_file"):
+        peer_keys.add(bus.file.parent / transport["token_file"])
+    others = [read_token(path) for path in peer_keys if path.exists()]
+    others.append(os.environ.get(transport.get("token_env", "HUB_TOKEN"), ""))
+    need(all(not hmac.compare_digest(key.encode(), other.encode()) for other in others),
+         "Upgrade and transport keys must be independent")
+    return key
+
+
+def lower_hex(value, length):
+    return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def fixed_install(raw):
+    need(isinstance(raw, str) and Path(raw).is_absolute() and ".." not in Path(raw).parts,
+         "Bind the absolute running skill directory")
+    target = safe_local(raw)
+    need(target.is_dir() and target == safe_local(ROOT) and target.name == "cg0x-agent-bus",
+         "Installation must be the running skill directory")
+    return target
+
+
+def sign_upgrade(bus, a):
+    need(bus.me == bus.coordinator and bus.role == "coordinator" and a.worker in bus.peers
+         and a.worker not in (bus.me, "human"), "Select a registered worker at its coordinator")
+    need(str(uuid.UUID(a.artifact_ref)) == a.artifact_ref and lower_hex(a.sha256, 64),
+         "Choose a canonical Relay ID and the exact ZIP SHA-256")
+    need(1 <= a.expires_in <= 86400, "Lifetime must be between one second and one day")
+    now = int(time.time())
+    return claim.signed(upgrade_key(bus, bus.cfg, a.key_file), type="upgrade_attestation", version=1,
+                        coordinator_id=bus.me, worker_id=a.worker, artifact_ref=a.artifact_ref,
+                        sha256=a.sha256, issued_at=now, expires_at=now+a.expires_in, nonce=uuid.uuid4().hex)
+
+
+def signed_grant(bus, row, fingerprint):
+    from bus import distinct_fields
+    payload = row["payload"]
+    raw = payload["body"].strip()
+    lines = raw.splitlines()
+    if len(lines) >= 3 and lines[0] in ("```json", "```") and lines[-1] == "```":
+        raw = "\n".join(lines[1:-1])
+    doc = json.loads(raw, object_pairs_hook=distinct_fields)
+    need(isinstance(doc, dict) and set(doc) == {"type", "version", "coordinator_id", "worker_id",
+         "artifact_ref", "sha256", "issued_at", "expires_at", "nonce", "mac"}, "Invalid upgrade statement")
+    need(doc["type"] == "upgrade_attestation" and type(doc["version"]) is int and doc["version"] == 1
+         and doc["coordinator_id"] == bus.coordinator and doc["worker_id"] == bus.me
+         and isinstance(doc["artifact_ref"], str) and str(uuid.UUID(doc["artifact_ref"])) == doc["artifact_ref"]
+         and doc["artifact_ref"] == payload.get("artifact_ref"), "Invalid upgrade binding")
+    issued, expires = doc["issued_at"], doc["expires_at"]
+    need(type(issued) is int and type(expires) is int and issued <= time.time() <= expires
+         and 1 <= expires-issued <= 86400, "Upgrade statement outside its validity window")
+    mac = doc.pop("mac")
+    need(lower_hex(mac, 64) and lower_hex(doc["sha256"], 64) and lower_hex(doc["nonce"], 32),
+         "Invalid upgrade digest, nonce or MAC")
+    key = upgrade_key(bus, bus.cfg, bus.cfg.get("coordinator_upgrade_key_file"))
+    need(hmac.compare_digest(mac, claim.signing(key, doc)), "Upgrade signature did not verify")
+    target = fixed_install(bus.cfg.get("coordinator_upgrade_install_dir"))
+    with closing(bus.connect()) as conn:
+        used = conn.execute("SELECT 1 FROM upgrade_nonces WHERE nonce=?", (doc["nonce"],)).fetchone()
+    need(not used, "Upgrade nonce already reserved or consumed")
+    grant = dict(artifact_ref=doc["artifact_ref"], sha256=doc["sha256"], nonce=doc["nonce"],
+                 install_dir=str(target), envelope_sha256=fingerprint)
+    archive = plain(bus.file.parent / "upgrade-artifacts" / (doc["artifact_ref"] + ".zip"))
+    if not archive.exists():
+        binding = bus.cfg.get("projects", {}).get("_general")
+        if binding is None:
+            mode = bus.cfg.get("workspace_scope", {}).get("dispatch", "manual")
+        else:
+            mode = binding.get("adapter", {}).get("type", "manual") if binding.get("workspace_trusted") is True else "manual"
+        script = ROOT.parent / "cg0x-agent-relay" / "scripts" / "relay.py"
+        return "awaiting-artifact", dict(upgrade_signature_verified=True, expected_sha256=doc["sha256"],
+                artifact_ref=doc["artifact_ref"], install_dir=str(target), destination=str(archive),
+                dispatch=mode, pull_args=["pull", doc["artifact_ref"], str(archive)],
+                paired_relay_available=script.is_file(),
+                instruction="Pull this exact artifact from the paired private Relay to destination. "
+                            "Check its digest, dispatch the same message again, then run doctor.")
+    grant["installed_tree_sha256"] = tree_digest(tree(target))
+    station_upgrade(bus.file.parent, grant, apply=False)
+    return "station-upgrade", grant
+
+
+def stage_signed_artifact(bus, row, detail):
+    # This narrow transfer only runs the local paired client's pull verb, never an inbound command or package.
+    script = plain(ROOT.parent / "cg0x-agent-relay" / "scripts" / "relay.py")
+    need(script.is_file(), "Paired private Relay client required")
+    dest = plain(Path(detail["destination"]))
+    dest.parent.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as directory:
+        incoming = Path(directory) / "artifact.zip"
+        result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(script), "pull",
+                                 detail["artifact_ref"], str(incoming)], capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=60, check=True)
+        receipt = json.loads(result.stdout)
+        raw = claim.read_package(plain(incoming))
+        need(isinstance(receipt, dict) and receipt.get("kind") == "skill" and
+             receipt.get("id") == detail["artifact_ref"] and receipt.get("size") == len(raw)
+             and receipt.get("sha256") == detail["expected_sha256"] == sha(raw), "Signed Relay artifact mismatch")
+        enrollment.verify_manifest(claim.archive_files(raw))
+        with closing(bus.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            decision, current = bus.upgrade_route(row)
+            if decision == "station-upgrade" and current["sha256"] == detail["expected_sha256"]:
+                return
+            need(decision == "awaiting-artifact" and current == detail, "Signed transfer authorization changed")
+            atomic(dest, raw, new=True)
 
 
 def station_upgrade(config_dir, grant, apply):
@@ -786,7 +959,109 @@ def tunnel(bus, a):
                 register="systemctl --user daemon-reload && systemctl --user enable --now agent-bus-tunnel.service")
 
 
+def policy_command(bus, a):
+    project = getattr(a, "project", None)
+
+    def edit(cfg):
+        need(project is None or project in cfg["projects"], "Unknown project alias")
+        if a.cmd == "upgrade-policy":
+            if a.allow is not None:
+                cfg["allow_coordinator_skill_upgrade"] = a.allow == "on"
+            if a.mode:
+                cfg["coordinator_skill_upgrade_mode"] = a.mode
+            if a.install_dir:
+                cfg["coordinator_upgrade_install_dir"] = str(fixed_install(a.install_dir))
+            if a.key_file:
+                cfg["coordinator_upgrade_key_file"] = str(upgrade_key_path(bus, cfg, a.key_file))
+            mode = cfg.get("coordinator_skill_upgrade_mode", "per-order-grant")
+            raw = cfg.get("coordinator_upgrade_key_file")
+            binding_change = bool(a.mode or a.key_file or a.install_dir or a.generate_key or a.allow == "on")
+            if mode == "signed-coordinator" and binding_change:
+                fixed_install(cfg.get("coordinator_upgrade_install_dir"))
+            create = False
+            if a.generate_key or a.key_file or (mode == "signed-coordinator" and binding_change):
+                path = upgrade_key_path(bus, cfg, raw)
+                create = a.generate_key and not path.exists()
+                if not create:
+                    upgrade_key(bus, cfg, raw)
+            return dict(mode=mode, allow=cfg.get("allow_coordinator_skill_upgrade", False),
+                        key_file=raw, install_dir=cfg.get("coordinator_upgrade_install_dir"), generate_key=create)
+        target = cfg if project is None else cfg["projects"][project]
+        if a.action == "set":
+            allow, confirm = set(a.allow), set(a.confirm)
+            need(not allow & confirm, "Conflicting allow and confirm values")
+            need(not (a.reset_project and (not project or a.preset or allow or confirm or a.add_outside_root
+                 or a.remove_outside_root or a.clear_outside_roots)), "Reset only one named project's overrides")
+            if a.reset_project:
+                target.pop("safety_policy", None)
+            else:
+                policy = dict(target.get("safety_policy", {}))
+                if a.preset:
+                    policy.update(claim.DEFAULT_SAFETY_POLICY if a.preset == "recommended" else claim.LEGACY_SAFETY_POLICY)
+                policy.update(dict.fromkeys(allow, "allow"))
+                policy.update(dict.fromkeys(confirm, "confirm"))
+                if a.clear_outside_roots or a.add_outside_root or a.remove_outside_root:
+                    inherited = claim.effective_policy(cfg, project).get("outside_workspace_roots", [])
+                    roots = [] if a.clear_outside_roots else list(policy.get("outside_workspace_roots", inherited))
+                    claim.checked_policy({"outside_workspace_roots": a.remove_outside_root + a.add_outside_root})
+                    roots = [r for r in roots if Path(r) not in {Path(k) for k in a.remove_outside_root}]
+                    for root in a.add_outside_root:
+                        if Path(root) not in {Path(k) for k in roots}:
+                            roots.append(root)
+                    policy["outside_workspace_roots"] = roots
+                if policy or "safety_policy" in target:
+                    target["safety_policy"] = claim.checked_policy(policy)
+        view = claim.safety_view(cfg, project)
+        return dict(view, markdown_table=view["safety_policy_table"])
+
+    def change():
+        cfg = bus.bound_config()
+        before = sha(claim.canonical(cfg))
+        result = edit(cfg)
+        if getattr(a, "action", None) == "show":
+            return result
+        if sha(claim.canonical(cfg)) == before and not result.get("generate_key"):
+            return dict(result, state="unchanged")
+        if not a.apply:
+            return dict(result, state="preview")
+        backup = bus.file.with_name(bus.file.name + ".bak." + stamp())
+        atomic(backup, bus.file.read_bytes(), new=True, private=True)
+        if result.get("generate_key"):
+            ensure_token(upgrade_key_path(bus, cfg, result["key_file"]))
+            upgrade_key(bus, cfg, result["key_file"])
+        bus.replace_config(cfg, before)
+        return dict(result, state="applied", backup=str(backup))
+    if not getattr(a, "apply", False):
+        return change()
+    with closing(bus.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        return change()
+
+
 def commands(sub):
+    safety = sub.add_parser("safety").add_subparsers(dest="action", required=True)
+    safety.add_parser("show").add_argument("--project")
+    setter = safety.add_parser("set")
+    setter.add_argument("--project")
+    setter.add_argument("--preset", choices=("recommended", "strict"))
+    for option in ("allow", "confirm"):
+        setter.add_argument("--" + option, choices=sorted(claim.EFFECT_LABELS), nargs="+", action="extend", default=[])
+    for option in ("add-outside-root", "remove-outside-root"):
+        setter.add_argument("--" + option, nargs="+", action="extend", default=[])
+    setter.add_argument("--clear-outside-roots", action="store_true")
+    setter.add_argument("--reset-project", action="store_true")
+    upgrade = sub.add_parser("upgrade-policy")
+    upgrade.add_argument("--allow", choices=("on", "off"))
+    upgrade.add_argument("--mode", choices=("per-order-grant", "signed-coordinator"))
+    upgrade.add_argument("--key-file")
+    upgrade.add_argument("--install-dir")
+    upgrade.add_argument("--generate-key", action="store_true")
+    for parser in (setter, upgrade):
+        confirm_args(parser)
+    sign = sub.add_parser("upgrade-sign")
+    for option in ("key-file", "worker", "artifact-ref", "sha256"):
+        sign.add_argument("--" + option, required=True)
+    sign.add_argument("--expires-in", type=int, default=3600)
     workspace = sub.add_parser("workspace").add_subparsers(dest="action", required=True)
     workspace.add_parser("suggest")
     scope = workspace.add_parser("scope")

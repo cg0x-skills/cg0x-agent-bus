@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing, contextmanager, nullcontext
 import hashlib
+import hmac
 from http.client import HTTPException, IncompleteRead
 import json
 import math
@@ -26,7 +27,8 @@ import enrollment
 import maintenance
 
 from maintenance import watcher_status
-from transports import AgentRelay, HttpHub, LocalDir, ReadDeadline, encode, http_json, loopback, transient_read
+from transports import AgentRelay, HttpHub, LocalDir, NoRedirect, ReadDeadline, encode, http_json, loopback, transient_read
+from urllib import error as urlerror, request as urlrequest
 from urllib.parse import urlsplit
 
 TERMINAL = {"ack", "done", "fyi", "blocked"}
@@ -574,6 +576,9 @@ class Bus:
         self.file = Path(file).expanduser().resolve(strict=True)
         self.cfg = json.loads(self.file.read_text(encoding="utf-8-sig"), object_pairs_hook=distinct_fields)
         self.me = self.cfg["identity"]
+        claim.effective_policy(self.cfg)
+        for alias in self.cfg["projects"]:
+            claim.effective_policy(self.cfg, alias)
         require(isinstance(self.cfg["agents"], list), "agents must be a list")
         self.peers = set(self.cfg["agents"]) | {"human"}
         require(self.me in self.peers, "Identity missing from registry")
@@ -588,6 +593,8 @@ class Bus:
         self.role = self.cfg.get("role", expected)
         require(self.role == expected, "role must agree with identity and coordinator_id")
         self.allow_coordinator_skill_upgrade = self.cfg.get("allow_coordinator_skill_upgrade", False)
+        require(self.cfg.get("coordinator_skill_upgrade_mode", "per-order-grant") in
+                ("per-order-grant", "signed-coordinator"), "Unknown coordinator upgrade mode")
         require(type(self.allow_coordinator_skill_upgrade) is bool, "allow_coordinator_skill_upgrade must be boolean")
         self.allow_worker_tasks = self.cfg.get("allow_worker_to_worker_task", False)
         require(type(self.allow_worker_tasks) is bool, "allow_worker_to_worker_task must be boolean")
@@ -633,6 +640,8 @@ class Bus:
                          (message_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status TEXT NOT NULL)""")
             conn.execute("CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, settled INTEGER NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS confirmed_archives (id TEXT PRIMARY KEY)")
+            if self.cfg.get("coordinator_skill_upgrade_mode") == "signed-coordinator":
+                conn.execute("CREATE TABLE IF NOT EXISTS upgrade_nonces (nonce TEXT PRIMARY KEY, mid TEXT NOT NULL, applied_at REAL)")
             conn.execute("CREATE TABLE IF NOT EXISTS parked (id TEXT PRIMARY KEY, reason TEXT NOT NULL, parked_at REAL NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS discarded (id TEXT PRIMARY KEY, reason TEXT NOT NULL, discarded_at REAL NOT NULL)")
             conn.execute("""CREATE TABLE IF NOT EXISTS results
@@ -1179,7 +1188,8 @@ class Bus:
             if p["from"] not in (scope["senders"] if scope else (self.coordinator, "human")) or not maintenance.project_alias(alias):
                 return "blocked", "project_or_sender_unregistered"
             if p["operation"] in RESERVED:
-                return "blocked", "protected_effect"
+                policy = claim.effective_policy(self.cfg, alias)
+                return "blocked", "protected_effect" if policy[p["operation"]] == "confirm" else "operation_not_allowed"
             if p["operation"] not in (scope["operations"] if scope else ("review", "implement")):
                 return "blocked", "operation_not_allowed"
             return self.scoped_route(row, roots, scope, target_project, create_project, preview)
@@ -1192,6 +1202,13 @@ class Bus:
         current = self.bound_config()
         if current.get("allow_coordinator_skill_upgrade") is not True:
             return "blocked", "operation_not_allowed"
+        if current != self.cfg:
+            return "manual", review
+        if current.get("coordinator_skill_upgrade_mode") == "signed-coordinator":
+            try:
+                return maintenance.signed_grant(self, row, fingerprint)
+            except (ValueError, OSError, KeyError, TypeError, SyntaxError, RecursionError, zipfile.BadZipFile) as exc:
+                return "manual", dict(review, review_reason=str(exc))
         grant = current.get("coordinator_skill_upgrade_grant")
         keys = {"envelope_sha256", "artifact_ref", "sha256", "installed_tree_sha256", "install_dir"}
         if (current != self.cfg or not isinstance(grant, dict) or set(grant) != keys or
@@ -1204,17 +1221,38 @@ class Bus:
             return "manual", dict(review, review_reason=str(exc))
         return "station-upgrade", grant
 
-    def registered_route(self, project, p):
+    def registered_route(self, project, p, alias=None):
         if not project or p["from"] not in project.get("senders", []):
             return "blocked", "project_or_sender_unregistered"
         op = project.get("operations", {}).get(p["operation"])
-        if p["operation"] in RESERVED or op and op.get("effect") in RESERVED:
+        policy = claim.effective_policy(self.cfg, alias or p["project"])
+        effects = {p["operation"], (op or {}).get("effect")} & RESERVED
+        if not op and ("safety_policy" in self.cfg or "safety_policy" in project):
+            return "blocked", "operation_not_allowed"
+        if any(policy[k] == "confirm" for k in effects):
             return "blocked", "protected_effect"
-        if (not op or op.get("effect") != "routine"
+        if (not op or op.get("effect") not in RESERVED | {"routine"}
                 or p["kind"] not in op.get("kinds", [])):
             return "blocked", "operation_not_allowed"
+        text = op.get("instruction", "")
+        dynamic = maintenance.operation_instruction(p["operation"], policy)
+        if effects:
+            if "target" in op:
+                text = maintenance.authorized_action(alias or p["project"], p, op, effects, policy)
+                if text is None:
+                    return "blocked", "protected_effect"
+            else:
+                text = (text + "\n" + dynamic) if text else dynamic
+            if project.get("workspace_trusted") is not True:
+                return "blocked", "workspace_untrusted"
+        elif (not text or text == maintenance.operation_instruction(p["operation"])
+              or (p["operation"] == "implement" and text.startswith("Implement approved routine code"))):
+            text = dynamic
+        elif p["operation"] == "implement":
+            text = "Effective station safety_policy takes precedence: " + dynamic + "\n" + text
+        op = dict(op, instruction=text)
         if project.get("adapter", {}).get("type") == "manual":
-            return "manual", None
+            return "manual", dict(instruction=text, target=op["target"]) if effects and "target" in op else None
         if project.get("workspace_trusted") is not True:
             return "blocked", "workspace_untrusted"
         if project.get("adapter", {}).get("type") == "headed-auto":
@@ -1233,7 +1271,8 @@ class Bus:
         p = row["payload"]
         alias = p["project"]
         mode = scope["dispatch"] if scope else "headed-auto"
-        detail = dict(dispatch=mode, instruction=maintenance.operation_instruction(p["operation"]))
+        detail = dict(dispatch=mode, instruction=maintenance.operation_instruction(
+            p["operation"], claim.effective_policy(self.cfg, alias)))
         registered = self.cfg["projects"]
         bindings = {key: (self.file.parent / v["workspace"]).resolve() for key, v in registered.items()}
         with closing(self.connect()) as db:
@@ -1283,12 +1322,16 @@ class Bus:
         if owners:
             require(len(owners) == 1, "Multiple bindings own this directory; use an explicit project")
             binding = registered[owners[0]]
-            bound_mode, _ = self.registered_route(binding, p)
+            bound_mode, bound_detail = self.registered_route(binding, p, owners[0])
             require(bound_mode in ("manual", "headed-auto"), "Use the registered project's authorized route")
             if bound_mode == "manual":
                 mode = "manual"
-            detail.update(dispatch=mode, instruction=binding["operations"][p["operation"]].get(
-                "instruction", maintenance.operation_instruction(p["operation"])))
+            if bound_detail and "instruction" in bound_detail:
+                detail["instruction"] = bound_detail["instruction"]
+            else:
+                detail["instruction"] = binding["operations"][p["operation"]].get(
+                    "instruction", maintenance.operation_instruction(p["operation"], claim.effective_policy(self.cfg, owners[0])))
+            detail.update(dispatch=mode, policy_project=owners[0])
         if saved.get("workspace"):
             require(saved["workspace"] == str(path), "Inspect previous handoff before rerouting")
         will_create = create_project or (general and target_project is None and not path.exists())
@@ -1298,6 +1341,11 @@ class Bus:
         return mode, detail
 
     def deliver(self, rid, dry=False, retry=False, *, headed=True, target_project=None, create_project=False):
+        result = self._deliver(rid, dry, retry, headed=headed, target_project=target_project, create_project=create_project)
+        project = result.get("policy_project") or self.lookup(rid)["payload"]["project"]
+        return dict(result, **claim.safety_view(self.cfg, project))
+
+    def _deliver(self, rid, dry=False, retry=False, *, headed=True, target_project=None, create_project=False):
         row = self.lookup(rid)
         with closing(self.connect()) as conn:
             inbox = conn.execute("SELECT settled FROM inbox WHERE id=?", (rid,)).fetchone()
@@ -1310,6 +1358,16 @@ class Bus:
         options = dict(target_project=target_project, create_project=create_project)
         decision, detail = self.route(row, preview=dry, **options)
         p = row["payload"]
+        if decision == "awaiting-artifact":
+            if not dry and detail["dispatch"] != "manual" and detail["paired_relay_available"]:
+                try:
+                    maintenance.stage_signed_artifact(self, row, detail)
+                except (OSError, ValueError, KeyError, SyntaxError, TypeError, subprocess.SubprocessError,
+                        zipfile.BadZipFile) as exc:
+                    return dict(id=rid, decision="manual", delivered=False, reason="Private Relay staging failed",
+                                error_type=type(exc).__name__)
+                return dict(detail, id=rid, decision="artifact-staged", delivered=False, next="Dispatch the same ID again")
+            return dict(detail, id=rid, decision=decision, delivered=False)
         if decision == "match-project":
             return dict(detail, id=rid, decision=decision, delivered=False)
         if decision == "headed-auto" and not headed:
@@ -1378,12 +1436,37 @@ class Bus:
             else:
                 decision = "blocked-at-hop-limit"
         elif decision == "station-upgrade":
-            require(self.bound_config() == self.cfg, "Upgrade approval changed; review locally")
-            result = maintenance.station_upgrade(self.file.parent, detail, apply=True)
+            with closing(self.connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                checked, grant = self.upgrade_route(row)
+                if checked != decision or grant != detail:
+                    conn.execute("DELETE FROM deliveries WHERE message_id=? AND fingerprint=? AND status='started'",
+                                 (p["message_id"], fingerprint))
+                    return dict(id=rid, decision="manual", delivered=False, reason="Upgrade authorization changed before switch")
+                if "nonce" in grant:
+                    # Persist intent before the filesystem switch. An interrupted switch requires local review.
+                    conn.execute("INSERT INTO upgrade_nonces VALUES (?,?,NULL)", (grant["nonce"], p["message_id"]))
+            try:
+                with closing(self.connect()) as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    require(self.bound_config() == self.cfg, "Upgrade approval changed; review locally")
+                    result = maintenance.station_upgrade(self.file.parent, detail, apply=True)
+                    if "nonce" in detail:
+                        conn.execute("UPDATE upgrade_nonces SET applied_at=? WHERE nonce=?", (time.time(), detail["nonce"]))
+            except (ValueError, OSError, KeyError, SyntaxError, TypeError, zipfile.BadZipFile):
+                if "nonce" not in detail:
+                    raise
+                with closing(self.connect()) as conn, conn:
+                    conn.execute("DELETE FROM deliveries WHERE message_id=? AND fingerprint=? AND status='started'",
+                                 (p["message_id"], fingerprint))
+                return dict(id=rid, decision="manual", delivered=False, reason="Inspect the reserved nonce and local installation")
             self.forward_result(row, dict(agent_bus_result=1, message_id=p["message_id"], kind="done",
                                           body="Verified station skill ZIP " + result["sha256"] + " (" + result["state"] + ")"))
         elif decision == "dispatch":
             project, op = detail
+            if p["operation"] in RESERVED or op.get("effect") in RESERVED:
+                require(self.cfg == self.bound_config() and self.route(row) == (decision, detail),
+                        "Local action or target changed; reload the configuration")
             receipt = self.adapter(project, op, row)
             if project["adapter"]["type"] not in ("claude", "workbuddy"):
                 (self.state / (uid(p["message_id"]) + ".receipt")).write_bytes(receipt)
@@ -1572,7 +1655,7 @@ class Bus:
                 prior = conn.execute("SELECT fingerprint,status FROM deliveries WHERE message_id=?", (p["message_id"],)).fetchone()
                 require(prior is None or prior[0] == fingerprint, "Envelope identity collision")
                 if prior != (fingerprint, "delivered"):
-                    require(decision != "station-upgrade", "Complete the approved upgrade before archive")
+                    require(decision not in ("station-upgrade", "awaiting-artifact"), "Complete the approved upgrade before archive")
                     require(decision != "match-project", "Resolve the project before acknowledging handoff")
                     require((decision, detail) != ("blocked", "project_or_sender_unregistered"), "Project awaiting authorized handoff")
                     require((decision, detail) != ("blocked", "protected_effect"), "Dispatch the protected-effect block before archive")
@@ -1617,6 +1700,7 @@ HARNESSES = {
               "按 OpenAI 官方平台说明安装，核对 codex exec --help；使用队列时另核对该版本的 queue --help。"),
     "antigravity": ("agy", ["https://antigravity.google/docs/cli/tutorial/", "https://antigravity.google/docs/cli/headless/"],
                     "按 Google 官方平台说明安装 agy，核对 agy --help。Bus 原生 ConversationService 另需宿主授权。"),
+    "grokbot": (None, [], "Grokbot Desktop 通过本机命令执行，并结合 Webhook Routine（eventFilter: body.wake == true + WakeParent）自动唤醒；用 watch --wake-webhook-file FILE 触发秒醒，侧边栏需手动置顶或放顶部分组。"),
     "generic": (None, [], "由本地操作员验收固定原生桥接器。没有通用 CLI 安装命令。"),
 }
 
@@ -1926,6 +2010,8 @@ def cli():
             s.add_argument("--max-transient-retries", type=int, default=0, help="Retry transient Hub reads; 0 waits indefinitely")
         if name == "watch":
             s.add_argument("--include-parked", action="store_true")
+            s.add_argument("--wake-webhook-file", type=Path, help="POST wake signal on new pending mail using local JSON")
+            s.add_argument("--once", action="store_true", help="Return after sending one wake signal")
         if name == "daemon":
             s.add_argument("--once", action="store_true")
         else:
@@ -1964,6 +2050,11 @@ def cli():
 
 
 def main(a):
+    if a.cmd == "upgrade-sign":
+        return maintenance.sign_upgrade(Bus(a.config, inspect_only=True), a)
+    if a.cmd in ("safety", "upgrade-policy"):
+        apply = getattr(a, "apply", False)
+        return maintenance.policy_command(Bus(a.config, local_receipt=True, inspect_only=not apply), a)
     if a.cmd in ("dashboard", "board"):
         import dashboard
         return dashboard.run(Bus(a.config, inspect_only=True), a, check, channel)
@@ -1998,7 +2089,7 @@ def main(a):
         a.config.parent.mkdir(parents=True, exist_ok=True)
         with a.config.open("xb") as dst:
             dst.write(EXAMPLE.read_bytes())
-        return {"created": str(a.config)}
+        return {"created": str(a.config), **claim.safety_view(json.loads(EXAMPLE.read_bytes()))}
     wait = send_wait_options(a) if a.cmd == "send" else None
     bus = Bus(a.config, a.cmd in ("project", "peer", "park") or a.cmd == "held" and a.action != "discard"
               or a.cmd == "history" and bool(a.message_id),
@@ -2024,6 +2115,8 @@ def main(a):
         if isinstance(bus.transport, HttpHub):
             bus.transport.poll(channel(bus.me), 1)
         return {"identity": bus.me, "role": bus.role, "coordinator_id": bus.coordinator,
+                **claim.safety_view(bus.cfg), "project_safety": {k: claim.safety_view(bus.cfg, k) for k in bus.cfg["projects"]},
+                "coordinator_skill_upgrade_mode": bus.cfg.get("coordinator_skill_upgrade_mode", "per-order-grant"),
                 "allow_coordinator_skill_upgrade": bus.allow_coordinator_skill_upgrade,
                 "allow_worker_to_worker_task": bus.allow_worker_tasks, "roster": bus.roster,
                 "projects": list(bus.cfg["projects"]), "transport": health}
@@ -2094,7 +2187,49 @@ def main(a):
                 bus.transport.monitor_read = None
 
 
+def load_wake_webhook(config_dir, value):
+    path = maintenance.safe_local(config_dir / Path(value).expanduser())
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "Expected a private regular webhook file without links")
+    data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=distinct_fields)
+    require(isinstance(data, dict) and {"webhook_url", "auth_token"} <= set(data)
+            <= {"webhook_url", "auth_token", "header_name", "header_value"}, "Invalid wake webhook configuration")
+    claim.check_http_endpoint(data["webhook_url"])
+    token = data["auth_token"]
+    require(isinstance(token, str) and token.strip() and not any(ord(c) < 32 or ord(c) == 127 for c in token),
+            "Invalid webhook auth_token")
+    token = token.strip()
+    header_name = data.get("header_name")
+    header_value = data.get("header_value")
+    if header_name is not None or header_value is not None:
+        require(isinstance(header_name, str) and header_name.strip() and not any(c in header_name for c in "\r\n:")
+                and isinstance(header_value, str) and not any(c in header_value for c in "\r\n"),
+                "Invalid webhook custom header")
+    return {"webhook_url": data["webhook_url"], "auth_token": token,
+            "header_name": header_name.strip() if header_name else None, "header_value": header_value}
+
+
+def send_wake_webhook(wh, agent_id, pending_count):
+    body = encode({"wake": True, "agent": agent_id, "pending_count": pending_count, "ts": int(time.time())})
+    token = wh["auth_token"]
+    secret = token[7:].strip() if token.lower().startswith("bearer ") else token
+    auth = token if token.lower().startswith("bearer ") else "Bearer " + token
+    headers = {"Content-Type": "application/json", "Authorization": auth,
+               "X-Hub-Signature-256": "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()}
+    if wh["header_name"] and wh["header_value"] is not None:
+        headers[wh["header_name"]] = wh["header_value"]
+    target = urlsplit(wh["webhook_url"])
+    handlers = [NoRedirect()] + ([urlrequest.ProxyHandler({})] if loopback(target.hostname) else [])
+    req = urlrequest.Request(wh["webhook_url"], data=body, headers=headers, method="POST")
+    with urlrequest.build_opener(*handlers).open(req, timeout=20) as resp:
+        resp.read(4096)
+        return {"ok": True, "status": resp.status, "pending_count": pending_count}
+
+
 def receive(bus, a, watcher=None):
+    wake_wh = (load_wake_webhook(bus.file.parent, a.wake_webhook_file)
+               if a.cmd == "watch" and getattr(a, "wake_webhook_file", None) is not None else None)
+    notified = set()
     last_window_warning = None
     while True:
         if watcher and watcher.error:
@@ -2109,15 +2244,42 @@ def receive(bus, a, watcher=None):
             print(json.dumps({"pending_outside_windows": outside, "action": "Review held list to free a pending window"}),
                   file=sys.stderr, flush=True)
         last_window_warning = outside
-        if a.cmd == "poll" or a.cmd == "watch" and batch["items"]:
+        if a.cmd == "poll":
             bus.annotate(batch["items"])
             return batch
+        if a.cmd == "watch":
+            if wake_wh is None:
+                if batch["items"]:
+                    bus.annotate(batch["items"])
+                    return batch
+            else:
+                current = {row["id"] for row in batch["items"]}
+                notified &= current
+                fresh = current - notified
+                if fresh:
+                    try:
+                        receipt = send_wake_webhook(wake_wh, bus.me, len(current))
+                    except (OSError, ValueError, urlerror.URLError) as exc:
+                        if getattr(a, "once", False):
+                            raise
+                        print(json.dumps({"wake_error": str(exc)[:160], "pending_count": len(current)},
+                                         ensure_ascii=False), file=sys.stderr, flush=True)
+                    else:
+                        notified |= fresh
+                        if getattr(a, "once", False):
+                            bus.annotate(batch["items"])
+                            return dict(batch, wake=receipt)
+                        print(json.dumps({"wake_sent": True, "status": receipt["status"],
+                                          "fresh_count": len(fresh), "pending_count": len(current)},
+                                         ensure_ascii=False), file=sys.stderr, flush=True)
         if a.cmd == "daemon":
             for row in batch["items"]:
                 if enrollment.human_control(bus, row):
                     continue
                 try:
                     result = bus.deliver(row["id"], headed=False)
+                    if result.get("decision") == "artifact-staged":
+                        result = bus.deliver(row["id"], headed=False)
                 except InvalidIncoming as exc:
                     output(bus.park(row["id"], str(exc)))
                     continue

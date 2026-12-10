@@ -42,6 +42,65 @@ def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+EFFECT_LABELS = {"git-push": "推送远端仓库", "outside-workspace": "写入项目之外",
+                 "external-send": "对外发送或公开发布", "delete-data": "不可逆删除数据",
+                 "credentials": "变更或披露凭据", "funds": "付款或购买资源"}
+LEGACY_SAFETY_POLICY = dict.fromkeys(EFFECT_LABELS, "confirm")
+DEFAULT_SAFETY_POLICY = dict(LEGACY_SAFETY_POLICY, **dict.fromkeys(
+    ("git-push", "outside-workspace", "external-send"), "allow"))
+
+
+def checked_policy(value):
+    need(isinstance(value, dict) and set(value) <= set(EFFECT_LABELS) | {"outside_workspace_roots"},
+         "Unknown safety policy field")
+    for effect, state in value.items():
+        if effect == "outside_workspace_roots":
+            need(isinstance(state, list), "Expected a list of absolute outside directories")
+            for root in state:
+                need(isinstance(root, str) and Path(root).is_absolute() and not Path(root).drive.startswith("\\\\")
+                     and ".." not in Path(root).parts,
+                     "Choose absolute local directories without traversal")
+                path = local_path(root)
+                need(not path.exists() or path.is_dir(), "Outside root must name a directory")
+        else:
+            need(state in ("allow", "confirm"), "Choose allow or confirm for each effect")
+    return value
+
+
+def effective_policy(cfg, project=None):
+    policy = dict(LEGACY_SAFETY_POLICY)
+    policy.update(checked_policy(cfg.get("safety_policy", {})))
+    binding = cfg.get("projects", {}).get(project, {})
+    policy.update(checked_policy(binding.get("safety_policy", {})))
+    return policy
+
+
+def format_safety_table(policy, source):
+    lines = ["| 操作 | 本机策略 |", "|---|---|"]
+    for effect, label in EFFECT_LABELS.items():
+        state = "已开放（免授权）" if policy[effect] == "allow" else "需授权"
+        lines.append(f"| {label}（{effect}） | {state} |")
+    lines.append("")
+    roots = policy.get("outside_workspace_roots", [])
+    lines.append("跨目录清单：" + ("、".join(roots) if roots else "未指定附加目录清单"))
+    lines.append("已授权的 Git 本地修改、升级替换与备份、非毁灭性数据库读写及增量迁移属于常规操作。"
+                 "已开放项可在授权 implement 任务中直接执行，无需再次确认；需授权项遇此暂停并报 blocked。可随时让 Agent 通过 safety set 调整。")
+    if source == "legacy-default":
+        lines.append("旧配置沿用逐项确认。可预览 safety set --preset recommended，确认切换后加 --apply。")
+    return "\n".join(lines)
+
+
+def safety_view(cfg, project=None):
+    policy = effective_policy(cfg, project)
+    binding = cfg.get("projects", {}).get(project, {})
+    source = "configured" if "safety_policy" in cfg or "safety_policy" in binding else "legacy-default"
+    targets = {name: {"effect": entry.get("effect"), "target": entry.get("target")}
+               for name, entry in binding.get("operations", {}).items() if "target" in entry}
+    return dict(safety_policy={k: policy[k] for k in EFFECT_LABELS}, safety_policy_source=source,
+                outside_workspace_roots=policy.get("outside_workspace_roots", []), registered_targets=targets,
+                safety_policy_table=format_safety_table(policy, source))
+
+
 def sha(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -251,7 +310,8 @@ def trusted_config(args, report):
         if getattr(args, "token_file", None) is not None:
             transport = {"type": "http-hub", "url": args.hub_url, "token_file": str(args.token_file)}
     return {"identity": report["agent_id"], "role": "worker", "coordinator_id": args.master_id,
-            "allow_worker_to_worker_task": False, "roster": {}, "agents": [args.master_id, report["agent_id"]],
+            "allow_worker_to_worker_task": False, "safety_policy": dict(DEFAULT_SAFETY_POLICY),
+            "roster": {}, "agents": [args.master_id, report["agent_id"]],
             "transport": transport, "state_dir": "state-" + report["agent_id"], "projects": {}}
 
 
@@ -360,19 +420,18 @@ def answer_ping(transport, connect, code, old):
 
 
 INBOX_TITLE = "📮 Agent Bus Inbox"
-INBOX_USAGE = (
+PINNED_INBOX_WARNING = (
     "**重要提醒：永远不要在置顶的 " + INBOX_TITLE + " 中下达项目指令或展开业务讨论。"
     "Mailroom（传达室）改名后也一样。业务上下文会影响指令同步与自动监听。**\n\n"
-    "在其他日常或项目聊天中，由主节点 Master Node 上的 Sender（发件会话）复制下面这句，填入收件人、项目和要求，由获准派单的身份发送：\n"
-    "\n```text\n请通过 Agent Bus 向 <agent_id> 下发 <项目别名> 的任务：<具体要求>，完成后通过 Bus 回复 done。\n```\n\n"
-    "工作节点 Worker Node 上的 Executor（执行会话）在登记的项目或 _general 中工作和回报：完成后向原发件人回复 done，遇到高风险先暂停并上报 blocked。"
-    "两种回报都用 `--reply-to <来信传输ID>` 关联原任务。Worker 的 blocked 默认送负责人；"
-    "显式指定 --to human 时只送 human。新发现的红线用 `--safety-effect` 标明。"
-    "Executor 直接向 Sender 回报，等待本地人工确认前先发 blocked，获准完成后对同一原信发 done。"
-    "Sender 派单首选一次调用 bus.py --config CONFIG send ... --wait-reply；超时后用 wait-reply --reply-to TASK_ID 续等；"
-    "收到 blocked 后可加 --after-id BLOCKED_ID 续等。"
+)
+DISPATCH_USAGE = (
+    "日常派单（在其他日常或项目聊天中，由主节点 Master Node 上的 Sender 发送，支持自然语言）：\n\n"
+    "```text\n请通过 Agent Bus 让 <agent_id> 核对一下 <项目别名> 的文档，完成后回复我。\n```\n\n"
+    "工作节点 Worker Node 上的 Executor 在绑定项目或 `_general` 中执行并直报 `done` / `blocked`。"
 )
 
+
+INBOX_USAGE = PINNED_INBOX_WARNING + DISPATCH_USAGE
 
 SCOPE_GUIDE = ("安装收尾或首次接单前运行 workspace suggest，结合本机项目给出 2～3 个编号选项，含手动登记。"
                "操作者选定后按确认的根目录、发件人和常规操作执行 workspace scope ... --apply。"
@@ -388,15 +447,24 @@ HEADED_GUIDE = (MATCH_GUIDE + "Mailroom（传达室）负责分拣和转交，�
                 "awaiting-handoff 时先核对此前投递，防止重复开聊。")
 
 
-def standby_guide(config, skill_root, *, created=False, harness=None):
+def standby_guide(config, skill_root, *, created=False, harness=None, cfg=None):
+    if cfg is None:
+        cfg = json.loads(Path(config).read_bytes()) if Path(config).is_file() else {}
+    table = safety_view(cfg)["safety_policy_table"]
+    usage = table + "\n\n" + DISPATCH_USAGE + "\n\n"
     watch = [sys.executable, "-I", "-B", "-X", "utf8", str(Path(skill_root) / "scripts/bus.py"),
              "--config", str(config), "watch"]
-    purpose = "Mailroom（传达室）只负责守信、分拣、暂存、转交到登记项目及归档；Executor 执行项目任务。工作节点采用带头值守时需要此窗口，主节点按需启用。展示名随时可改。"
+    footer = ("下一步：可随时让我调整上面权限、按需扫描本机工程根目录，或切换纯后台 `OS daemon`"
+              "（停止监听并归档独立窗口后侧边栏不再显示）。")
+    if harness in ("codex-cli", "codebuddy", "headless", "daemon"):
+        guide = "在独立终端运行 watch 或按需 poll。后台 daemon 须使用已验收的项目适配器。"
+        return dict(state="guidance_only", recommended_title=None, watch_argv=watch, launch_prompt=guide,
+                    original_chat=usage + guide + "\n\n" + footer)
     if harness == "claude":
         guide = ("Claude Code 可在独立终端运行 watch 或按需 poll。后台派单请先验收项目绑定的原生 claude 适配器，"
                  "经操作员确认后，在 Claude 会话外用 OS daemon 单独守信。")
         return dict(state="guidance_only", recommended_title=None, watch_argv=watch, launch_prompt=guide,
-                    original_chat=guide + SCOPE_GUIDE)
+                    original_chat=usage + guide + "\n\n" + footer)
     if harness == "workbuddy":
         guide = ("WorkBuddy Desktop 在 Windows 实测仅可改会话名，缺少程序化建聊、置顶与跨聊天投递。"
                  "单次终端调用默认 120 秒、上限 600 秒，后台退出无法可靠唤醒已结束的聊天。"
@@ -404,31 +472,37 @@ def standby_guide(config, skill_root, *, created=False, harness=None):
                  "再用 ack ID --handoff-receipt <CHAT_LABEL> 记录实际承接聊天并归档。"
                  "如需无人值守，单独登录 @tencent-ai/codebuddy-code 原生 CLI，验收本机项目适配器后，经确认启用 OS daemon。")
         return dict(state="guidance_only", recommended_title=None, watch_argv=[], launch_prompt=guide,
-                    original_chat=INBOX_USAGE + "\n\n" + guide + SCOPE_GUIDE)
+                    original_chat=usage + guide + "\n\n" + footer)
     if harness == "deepseek-harness":
         guidance = ("DeepSeek Harness 0.2.1.0 缺少退出唤醒、跨会话派活和程序化建聊置顶。"
                     "禁止用作常驻带头 Inbox；循环 job_output 每约 10 分钟唤醒模型并消耗 token。"
                     "请按需手动 poll，或在配置 DEEPSEEK_API_KEY 与已验收适配器后，经明确确认启用 OS daemon。")
         return dict(state="guidance_only", recommended_title=INBOX_TITLE, watch_argv=[], launch_prompt=guidance,
-                    original_chat=INBOX_USAGE + "\n\n" + guidance + "下一步可手动查信，交付后按接单回执归档。" + SCOPE_GUIDE)
+                    original_chat=usage + guidance + "\n\n" + footer)
+    if harness == "grokbot":
+        guide = ("Grokbot 支持程序化建聊与跨会话派发，但本机命令退出无法唤醒空闲会话，且侧边栏置顶需手动完成。"
+                 "如用户已要求接入并启用传达室，直接程序化新建无业务项目的独立会话命名为 " + INBOX_TITLE
+                 + "，为它建立 `Webhook Routine`（开启 `WakeParent`，`eventFilter` 设 `body.wake == true`），"
+                 + "并启动常驻 0-token 门铃监听 `watch --interval 5 --wake-webhook-file grokbot-webhook.local.json`；否则先展示步骤。"
+                 + "\n\n" + HEADED_GUIDE)
+        summary = "已创建独立收件箱并配置 Webhook 门铃守信。" if created else "已给出 Grokbot 传达室与 Webhook 秒醒启动句（待回执确认）。"
+        return dict(state="created" if created else "guidance_only", recommended_title=INBOX_TITLE, watch_argv=watch,
+                    launch_prompt=guide,
+                    original_chat=PINNED_INBOX_WARNING + usage + summary + "\n\n" + footer)
     posture = {
         "antigravity": "用可唤醒本会话的异步后台 watch --interval 5，启动后结束回合。不设 NotificationTimeoutSeconds 或其他周期唤醒；断网时进程自行重连，收信后由退出通知唤醒，非零退出时报告故障。",
         "codex": "**保持当前回合阻塞在 watch --interval 5 工具调用内，零 token 等待 JSON。严禁用短 yield_time_ms 提前放回后台并结束回合。**",
     }.get(harness, "先核实宿主能力，确认退出可唤醒才用后台 watch，否则阻塞等待。两者均不可用时告知用户需要手动 poll。")
     launch = ("请先核实这份配置是否已有 watch 或 daemon，已有监听时复用。Antigravity 可先预演本机参数 "
               + json.dumps(watch[:-1] + ["inbox","activate","--harness","antigravity"], ensure_ascii=False)
-              + "，仅在宿主支持且我明确确认创建、置顶和启动后加 --apply。其他 GUI 或手动操作时，请展示步骤并等我明确确认，"
+              + "，当用户明确要求建立主/工作节点并启用传达室（或当次已明确授权）时，直接加 --apply 建聊并完成置顶和启动；其他 GUI 若用户明确授权且宿主支持自动建聊与唤醒，也可直接创建并启动，否则先展示步骤并等我明确确认，"
               "再新建无业务项目的独立会话，命名为 " + INBOX_TITLE + " 并置顶或星标。"
               + posture + "按以下 JSON 参数数组启动监听（默认间隔 5 秒），路径逐项按数据传入："
               + json.dumps(watch, ensure_ascii=False) + "。" + HEADED_GUIDE +
               "处理后再次等待，请分别报告创建、置顶和开始等待的实际结果。")
-    switch = ("若当前宿主和系统支持 OS daemon，随时可要求“关掉置顶窗口切纯后台 daemon”。"
-              "确认切换后先停止 watch 和自动重启等待，核实已退出，再用同一配置启动并验证唯一后台监听。"
-              "关停并归档可见收件箱后，侧边栏将不再显示它。沿用项目、配置和投递账本。")
-    summary = "已创建独立收件箱；置顶和 watch 启动待宿主回执确认。" if created else "已给出置顶收件箱的启动句。"
+    summary = "已创建独立收件箱；置顶和 watch 启动待宿主回执确认。" if created else "已给出置顶收件箱（Mailroom）的启动句，展示名随时可改。"
     return dict(state="created" if created else "guidance_only", recommended_title=INBOX_TITLE, watch_argv=watch, launch_prompt=launch,
-                original_chat=INBOX_USAGE + "\n\n" + summary + purpose + switch
-                + "下一步可邀请另一台设备、登记本机项目，或在授权项目内发送测试任务。" + SCOPE_GUIDE)
+                original_chat=PINNED_INBOX_WARNING + usage + summary + "\n\n" + footer)
 
 
 def check_handshake(config, transport, code, seconds, skill_root=None):
@@ -446,6 +520,7 @@ def check_handshake(config, transport, code, seconds, skill_root=None):
         return answer_ping(transport, lambda: sqlite3.connect(ledger, timeout=10), code, old)
     waiting = {"state": "awaiting_welcome_and_ping"}
     result = wait_for(transport, seconds, 1, waiting, observe, {waiting["state"]})
+    result.update(safety_view(cfg))
     if result["state"] == "ping_answered":
         result["standby"] = standby_guide(config, skill_root or old["target"], harness=old["report"].get("harness"))
         if seconds:
@@ -454,6 +529,7 @@ def check_handshake(config, transport, code, seconds, skill_root=None):
 
 
 def after_report(config, transport, args, old, result):
+    result.update(safety_view(old["config"]))
     seconds = getattr(args, "wait_seconds", 0)
     if not seconds:
         return result
@@ -610,6 +686,7 @@ def claim_connected(args):
                    "config_parent_writable": writable_parent(config) if config else None,
                    "expected_agent": row["payload"]["expected_agent"], "planned_report": data,
                    "planned_config": trusted_config(args, data) if args.agent_id else None}
+        preview.update(safety_view({"safety_policy": DEFAULT_SAFETY_POLICY}))
         if not args.apply:
             return preview
         need(config and target and args.agent_id, "Apply needs --worker-config, --install-root and --agent-id")

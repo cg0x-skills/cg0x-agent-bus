@@ -153,11 +153,11 @@ def handoff(endpoint, code, rid, digest, master, key, source, data, auto=False):
             "其他情况请停下等待操作者确认。如指令要求预览后确认，始终等候该次确认。获得授权后，"
             "对同一客户端保留全部参数并追加 --apply。获胜者只安装被动文件并报到。"
             + guidance + " 等待审批时保留报到，暂缓启动监听。claim 等待返回 connected，或之后 enroll check "
-            "取得握手 pong 后，请在原聊天展示 standby.launch_prompt 和 original_chat。所有 GUI 默认引导建立可见、"
-            "独立、置顶的 " + claim.INBOX_TITLE + " watch；先确认，再创建、置顶、监听。分别报告实际回执或仅已给出启动句。"
-            "告知用户用途、可改名和下一步；支持 OS daemon 时，可再经确认停掉 watch、归档聊天，"
-            "改用侧边栏不再可见的纯后台守护。回到原聊天交付时，请将下面的提醒与派单模板一起展示给用户。\n\n"
-            + claim.INBOX_USAGE + "\n" + claim.SCOPE_GUIDE
+            "取得握手 pong 后，请在原聊天展示 standby.original_chat（含权限表与派单示例）。所有带侧边栏的满血 GUI 默认引导建立可见、"
+            "独立、置顶的 " + claim.INBOX_TITLE + "；当用户明确授权接入并启用传达室且宿主支持程序化建聊与唤醒时直接创建并启动监听，"
+            "否则先展示 standby.launch_prompt 等确认后再建。分别报告实际回执或仅已给出启动句。"
+            "告知用户可随时改名、改权限或切换纯后台 daemon；按需执行 workspace suggest 登记工作区。\n\n"
+            + claim.INBOX_USAGE + "\n\n" + claim.SCOPE_GUIDE
             + ("\n跨机通过 SSH 转发至只监听回环的远端 Hub。仅用本机可信别名传 --ssh-host ALIAS；"
                "临时隧道在认领结束时关闭，常驻模板见 tunnel render。" if endpoint.startswith("http://")
                and claim.loopback(claim.parse.urlsplit(endpoint).hostname) else "")
@@ -563,6 +563,7 @@ def reconcile(path, opts):
     inv = bool(getattr(opts, "issue_invite", False))
     preview = dict(state="preview", config_file=str(path), preserved=sorted(cfg), add_projects=sorted(additions),
                    issue_invite=inv, backup_on_change=bool(additions))
+    preview.update(claim.safety_view(cfg))
     if getattr(opts, "dry_run", False):
         return preview
     if not getattr(opts, "apply", False):
@@ -582,6 +583,7 @@ def reconcile(path, opts):
             m.atomic(path, encode(cfg))
     doctor = protocol.main(argparse.Namespace(config=path, cmd="doctor"))
     result = dict(state="ready", doctor=doctor, backup=str(backup) if backup else None, added=sorted(additions),
+                  **claim.safety_view(cfg),
                   standby=claim.standby_guide(path, ROOT, harness=getattr(opts,"harness",None) or cfg.get("harness")))
     if inv:
         result.update(create(protocol.Bus(path), argparse.Namespace(ttl=1800, expected_agent=None, auto_approve=False,
@@ -590,7 +592,7 @@ def reconcile(path, opts):
     return result
 
 
-def remote_plan(path, token, endpoint, apply, active=None):
+def remote_plan(path, token, endpoint, apply, active=None, harness=None):
     import maintenance as m
     folder = safe_local(path.parent / "hub-deployment")
     need(token != folder and folder not in token.parents, "Keep the credential outside the deployment bundle")
@@ -626,8 +628,9 @@ def remote_plan(path, token, endpoint, apply, active=None):
         "use a dedicated test channel for post/poll/archive/history. If post-start checks fail, stop this service and restore only "
         "the changed code listed in code.json from the code/ backup (null denotes a newly introduced file). Restart the previous code "
         "against the same live database. Never copy a snapshot over the live database. After health succeeds use setup --scenario existing.\n")
+    cfg = json.loads(path.read_bytes()) if path.is_file() else {"safety_policy": claim.DEFAULT_SAFETY_POLICY}
     result = dict(state="remote_prepared" if apply else "preview", endpoint=endpoint or None, token_file=str(token),
-                  original_chat=claim.INBOX_USAGE,
+                  **claim.safety_view(cfg), original_chat=claim.standby_guide(path, ROOT, harness=harness, cfg=cfg)["original_chat"],
                   credential_action="reuse" if token.exists() else ("import" if active else "create"),
                   guide=str(folder / ("DEPLOY-" + digest + ".md")),
                   package=str(folder / ("cg0x-agent-bus-" + digest + ".zip")), sha256=digest)
@@ -672,7 +675,7 @@ def setup(config_path, opts=None):
             need(token != path, "Keep credential separate from configuration")
             if opts.endpoint:
                 claim.check_http_endpoint(opts.endpoint)
-            return remote_plan(path, token, opts.endpoint, opts.apply, active)
+            return remote_plan(path, token, opts.endpoint, opts.apply, active, opts.harness or view.cfg.get("harness"))
         return reconcile(path, opts)
     scripted = bool(getattr(opts, "scenario", None))
     if scripted:
@@ -696,7 +699,7 @@ def setup(config_path, opts=None):
         mapping[alias] = folder
     need(isinstance(mapping, dict) and all(claim.identifier(k) and isinstance(v,str) and
          Path(v).expanduser().is_dir() for k,v in mapping.items()), "Use existing local project directories")
-    policy = "manual" if scripted else input("4. Six high-risk effects always stop. Enrollment [manual/named-auto]: ").strip()
+    policy = "manual" if scripted else input("4. Review the six permissions in setup preview. Enrollment [manual/named-auto]: ").strip()
     need(policy in ("manual","named-auto"), "Explicit enrollment policy required")
     expected = input("New worker ID preapproved for roster write: ").strip() if policy == "named-auto" else None
     if expected:
@@ -716,7 +719,7 @@ def setup(config_path, opts=None):
     if mode == "remote":
         if endpoint:
             claim.check_http_endpoint(endpoint)
-        plan = remote_plan(path, token, endpoint, False)
+        plan = remote_plan(path, token, endpoint, False, harness=getattr(opts, "harness", None))
         if getattr(opts,"dry_run",False):
             return plan
         if not getattr(opts,"apply",False):
@@ -726,7 +729,7 @@ def setup(config_path, opts=None):
                             next="To prepare locally use setup --scenario remote --agent-id ID --apply")
             if input("Enter APPLY to prepare local files only: ") != "APPLY":
                 return dict(plan,state="cancelled")
-        return remote_plan(path, token, endpoint, True)
+        return remote_plan(path, token, endpoint, True, harness=getattr(opts, "harness", None))
     need(endpoint, "Hub location required")
     if mode == "local-dir":
         need(named is None, "Local-dir needs no token")
@@ -747,11 +750,13 @@ def setup(config_path, opts=None):
                         "operations": {}, "senders": [identity]} for alias, folder in mapping.items()}
     cfg = dict(identity=identity, role=role, coordinator_id=identity, agents=[identity], roster={},
                enrollment={"auto_approve": policy == "named-auto"}, allow_worker_to_worker_task=False,
+               safety_policy=dict(claim.DEFAULT_SAFETY_POLICY),
                max_hops=4, state_dir="state-" + identity, transport=transport, projects=projects)
     if getattr(opts,"harness",None):
         cfg["harness"] = opts.harness
     preview = dict(state="preview", mode=mode, config_file=str(path), config=cfg, invite_for=expected,
                    will_start_local_hub=mode == "local", will_post_embedded_invitation=True)
+    preview.update(claim.safety_view(cfg))
     if getattr(opts, "dry_run", False):
         return preview
     if not getattr(opts, "apply", False):
@@ -815,7 +820,7 @@ def setup(config_path, opts=None):
             result["local_hub_directory"] = str(path.parent / ("hub-" + identity))
             service.stdin.write(b"K")
             service.stdin.flush()
-        return {"state": "ready", "doctor": doctor, "local_hub_pid": server_pid,
+        return {"state": "ready", "doctor": doctor, "local_hub_pid": server_pid, **claim.safety_view(cfg),
                 "standby": claim.standby_guide(path, ROOT, harness=cfg.get("harness")), **result}
     except BaseException:
         if service:

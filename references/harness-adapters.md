@@ -48,7 +48,7 @@ On hosts that support a resident Mailroom, offer it as an option after Master se
 
 > 请先查看这份配置有没有运行中的监听，已有就复用。请展示新建、置顶和启动步骤，等我明确确认后，另开独立的 📮 Agent Bus Inbox，会话里只转交来信。按本宿主已核实的等待方式和所附本机参数运行 watch，Codex Desktop 保持阻塞等待，把创建、置顶和实际开始等待的结果分别告诉我。
 
-**Required in the original Master and Worker chat.** Display the warning prominently and put the copyable task prompt immediately below it. Keep both in the final handover, including when only launch guidance has been provided.
+**In the original Master or Worker chat**, show the permission table and copyable task prompt. Include the pinned Inbox warning on desktop hosts with that capability.
 
 > **重要提醒：永远不要在置顶的 📮 Agent Bus Inbox 中下达项目指令或展开业务讨论。监听会话改名后也一样。业务上下文会影响指令同步与自动监听。**
 
@@ -142,7 +142,16 @@ CodeBuddy 帮助探针为 Bun 创建单次可写的临时目录，供 TEMP、TMP
 
 For a registered local integration set type to `command` with `argv` as an array beginning with an absolute native executable. All arguments are fixed by the operator. The helper reads one UTF-8 JSON row on stdin, including payload and transport ID. It should dispatch by the registered operation and data schema, validate its own permissions and return zero only after receiving a delivery receipt. Do not evaluate the body, substitute arguments into a shell, follow an artifact automatically, or call a model with arbitrary executable instructions from the envelope. For effects enforceable only by the target, use a dedicated constrained handler. The parent preserves complete stdout as the local receipt.
 
-For Grokbot, select a verified native receive/queue interface from the installed version. Bind a local stdin helper to one project and one destination chat; convert only the expected data fields, and preserve the native receipt. Until that interface and its acknowledgement are verified, use type `manual`: run poll, hand the specified work to its project, then acknowledge the transport ID. No Grokbot-native API or live acceptance is assumed.
+### Grokbot Desktop & Webhook Doorbell
+
+Verified on Windows (`--harness grokbot`) with Grokbot's local execution daemon:
+
+- **Programmatic chat creation & cross-chat wakeup.** Grokbot supports creating independent Mailroom (`📮 Agent Bus Inbox`) and per-task Executor conversations programmatically, waking the Executor across sessions, returning linked `done`/`blocked` receipts, and archiving with `ack ID --handoff-receipt <Executor_ID>`. Sidebar pinning requires manual pinning or top-group placement.
+- **Background command exit does not wake idle chats.** A plain `watch` process exits cleanly upon receiving mail, but idle Grokbot conversations do not resume automatically from command-exit notifications alone.
+- **0-token Webhook doorbell (`watch --wake-webhook-file`).** Bind a `Webhook Routine` on the `📮 Agent Bus Inbox` conversation with `WakeParent` enabled and `eventFilter` set to `body.wake == true` (verified `api2.cursor.sh` strips custom HTTP headers before `eventFilter`, while JSON body fields pass through). Save `webhook_url` and `auth_token` in a local owner-only JSON file beside the worker config (never post secrets into chat), and run:
+  `bus.py --config WORKER_CONFIG watch --interval 5 --wake-webhook-file grokbot-webhook.local.json`
+  `watch` stays 0-token when idle, sends only a minimal metadata-only JSON POST (`{"wake": true, "agent": "...", "pending_count": N, "ts": ...}`) with `Authorization: Bearer ...` and `X-Hub-Signature-256` whenever new pending mail IDs appear, and deduplicates repeats until dispatched/acked. Keep the persistent doorbell listener under the user's local service supervisor.
+- Keep bound `type: "manual"` / `headed-auto` permissions subject to local host execution approvals when running commands on Windows.
 
 ## Returning a result without Hub credentials
 
@@ -177,3 +186,7 @@ Use one host tool call for `bus.py --config CONFIG send ... --wait-reply`. The f
 Exact local bindings and exact directory names use their normal dispatch path. A missing scoped project returns `match-project` with up to 200 sorted direct-child candidates and their total count. The Inbox reads the requested alias and task as data. For a single clear match run `dispatch ID --target-project ALIAS --dry-run`, verify the existing workspace, then repeat without `--dry-run`. Duplicate targets across roots require operator resolution. For a general task the preview includes `workspace_candidates` when a scope exists. Explicit bindings retain their own authorization.
 
 For ambiguous, incomplete or unmatched choices, park the item, send a linked blocked report with only shareable candidate aliases and immediately resume watch. Daemon parks unresolved matches. Only a task explicitly requesting a new project can use `dispatch ID --create-project` under local creation permission in headed-auto mode. On transfer record the receiving project's receipt with `ack ID --handoff-receipt RECEIPT`. The selected directory is local handoff metadata. Reply with `send --reply-to ID` and omit `--project` to inherit the original envelope project.
+
+## 安装收尾权限
+
+在原聊天展示 safety_policy_table，包含本机六项权限和跨目录约束。具备置顶收件箱的 GUI 同时展示置顶提醒。claude、codex-cli、codebuddy、headless、daemon、workbuddy 和 deepseek-harness 展示派单模板、回执、项目范围及各自的值守方式。执行者根据本机项目指令工作，遇到待确认动作时向原单回复 blocked。
